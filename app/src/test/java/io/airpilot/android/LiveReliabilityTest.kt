@@ -4,6 +4,10 @@ package io.airpilot.android
 import io.airpilot.android.capture.AudioStreamer
 import io.airpilot.android.providers.GeminiLiveTransport
 import io.airpilot.android.service.releaseResource
+import io.airpilot.android.ui.observeSessionStatus
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -128,5 +132,20 @@ class LiveReliabilityTest : GeminiLiveTransport.Callbacks {
         releaseResource("audio") { released.add("audio") }
         releaseResource("capture") { released.add("capture") }
         assertEquals(listOf("audio", "capture"), released)
+    }
+
+    @Test fun visibleHomeRefreshesAfterTimeoutAndStopsObservingWhenPaused() = runTest {
+        val status = MutableStateFlow("connecting")
+        val rendered = mutableListOf<String>()
+        val job = observeSessionStatus(status) { rendered += status.value }
+        yield()
+        status.value = "listening"
+        yield()
+        status.value = "timeout"
+        yield()
+        job.cancel()
+        status.value = "another session"
+        yield()
+        assertEquals(listOf("connecting", "listening", "timeout"), rendered)
     }
 }

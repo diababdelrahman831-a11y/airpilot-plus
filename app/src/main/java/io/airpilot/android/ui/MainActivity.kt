@@ -55,8 +55,10 @@ import io.airpilot.android.wake.WakeWordService
 import io.airpilot.android.widget.AirPilotWidget
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 
@@ -81,6 +83,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var rootFrame: FrameLayout
     private lateinit var stageContainer: FrameLayout
     private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var sessionUpdates: Job? = null
     private var updateDialog: MandatoryUpdateDialog? = null
 
     private var currentStage = Stage.HOME
@@ -305,12 +308,16 @@ class MainActivity : ComponentActivity() {
             } else if (triedAccessibility) {
                 showStage(Stage.ACCESS)
             }
-        } else if (currentStage == Stage.HOME) {
-            refreshHome()
+        }
+        // A timeout or transport failure can stop the service without another onResume.
+        sessionUpdates = updateScope.observeSessionStatus(AgentForegroundService.status) {
+            if (currentStage == Stage.HOME) refreshHome()
         }
     }
 
     override fun onPause() {
+        sessionUpdates?.cancel()
+        sessionUpdates = null
         syncRecentsShield()
         io.airpilot.android.service.SpeakerLink.preview(this, false)
         super.onPause()
@@ -1223,3 +1230,6 @@ class MainActivity : ComponentActivity() {
         ProviderType.OPENAI_COMPATIBLE -> UiKit.ACCENT
     }
 }
+
+internal fun CoroutineScope.observeSessionStatus(status: StateFlow<String>, refresh: () -> Unit): Job =
+    launch { status.collect { refresh() } }
