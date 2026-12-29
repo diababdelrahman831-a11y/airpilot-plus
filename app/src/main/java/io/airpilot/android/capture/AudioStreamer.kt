@@ -17,6 +17,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
@@ -88,12 +89,16 @@ internal class PcmPower {
 class AudioStreamer(
     private val scope: CoroutineScope,
     private val context: Context,
+    private val onFailure: () -> Unit,
     private val onMicChunk: (ByteArray) -> Boolean,
 ) : AutoCloseable {
     companion object {
         const val IN_SAMPLE_RATE = 16_000
         const val OUT_SAMPLE_RATE = 24_000
         internal const val CHUNK_BYTES = 1280 // 40 ms of 16 kHz 16-bit mono PCM
+        internal fun checkRead(bytes: Int) {
+            check(bytes > 0) { "Blocking AudioRecord.read returned $bytes" }
+        }
     }
 
     private val gate = SpeakerGate()
@@ -151,19 +156,27 @@ class AudioStreamer(
         recorder = rec
         if (android.os.Build.VERSION.SDK_INT >= 31) followSpeaker(rec)
         if (AcousticEchoCanceler.isAvailable()) {
-            aec = runCatching { AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
+            aec = runCatching { AcousticEchoCanceler.create(rec.audioSessionId) }.getOrNull()
+            runCatching { aec?.enabled = true }
         }
         rec.startRecording()
         check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING)
         Log.i("PlusSession", "recordSession=${rec.audioSessionId} aec=${aec?.enabled}")
 
-        captureJob = scope.launch(Dispatchers.IO) {
+        val errors = CoroutineExceptionHandler { _, cause ->
+            if (!closed) {
+                Log.e("PlusSession", "capture failed type=${cause.javaClass.simpleName}")
+                onFailure()
+            }
+        }
+        captureJob = scope.launch(Dispatchers.IO + errors) {
             val buf = ByteArray(CHUNK_BYTES)
             var raw = PcmPower()
             var sent = PcmPower()
             while (isActive && !closed) {
                 val read = rec.read(buf, 0, buf.size)
-                if (read <= 0 || closed) continue
+                if (closed || !isActive) break
+                checkRead(read)
                 val output = track.routedDevice?.type ?: communicationOutput
                 val previous = gate.gated
                 val now = SystemClock.elapsedRealtime()
@@ -232,11 +245,13 @@ class AudioStreamer(
             val track = player ?: return
             // Serialize writes with flush, but never block the capture loop on a write.
             synchronized(track) {
+                if (closed) return
                 synchronized(gate) { gate.writing = true }
                 var n = 0
                 try {
                     n = track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
                     if (n != pcm.size) Log.w("PlusSession", "playback wrote=$n expected=${pcm.size}")
+                    if (n < 0 && !closed) onFailure()
                 } finally {
                     synchronized(gate) {
                         gate.wrote(n)
@@ -244,7 +259,10 @@ class AudioStreamer(
                     }
                 }
             }
-        }.onFailure { Log.w("AirPilot", "Audio playback write failed", it) }
+        }.onFailure {
+            Log.w("AirPilot", "Audio playback write failed", it)
+            if (!closed) onFailure()
+        }
     }
 
     /** Immediately drops queued assistant audio when the user interrupts (barge-in). */
@@ -265,7 +283,7 @@ class AudioStreamer(
     override fun close() {
         if (closed) return
         closed = true
-        removeRouteListener?.invoke()
+        runCatching { removeRouteListener?.invoke() }
         removeRouteListener = null
         captureJob?.cancel()
         runCatching { aec?.release() }

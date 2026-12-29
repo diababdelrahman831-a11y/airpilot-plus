@@ -20,7 +20,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -38,7 +38,7 @@ class GeminiLiveTransport(
     private val apiKey: String,
     private val baseUrl: String = ProviderType.GEMINI.defaultBaseUrl,
     private val callbacks: Callbacks,
-    private val client: OkHttpClient = defaultWsClient(),
+    private val client: WebSocket.Factory = defaultWsClient(),
     private val memoryBlock: String = "",
     private val mediaResolution: String? = DEFAULT_MEDIA_RESOLUTION,
     private val networkMonitor: NetworkQualityMonitor? = null,
@@ -160,7 +160,10 @@ class GeminiLiveTransport(
     private val closed = AtomicBoolean(false)
     private val ready = AtomicBoolean(false)
     private val useMinimalSetup = AtomicBoolean(false)
-    private val reconnectAttempts = AtomicInteger(0)
+    private var reconnectAttempts = 0
+    private var readySinceNs = 0L
+    private var setupDeadline: ScheduledFuture<*>? = null
+    private var draining = false
     private val lastFrameAtMs = AtomicLong(0L)
     private val lastSentVisualHash = AtomicLong(0L)
     @Volatile private var lastSentUiFingerprint: String = ""
@@ -182,7 +185,7 @@ class GeminiLiveTransport(
 
     @Synchronized
     fun connect() {
-        if (closed.get()) return
+        if (closed.get() || ws != null) return
         if (apiKey.isBlank()) {
             callbacks.onError("Missing Gemini API key")
             return
@@ -193,7 +196,7 @@ class GeminiLiveTransport(
             .header("x-goog-api-key", apiKey)
             .build()
 
-        ws = client.newWebSocket(
+        val socket = client.newWebSocket(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -210,41 +213,22 @@ class GeminiLiveTransport(
                         mediaResolution = mediaResolution,
                         includeLatencyTuning = !useMinimalSetup.get(),
                     )
-                    webSocket.send(setup.toString())
+                    if (!webSocket.send(setup.toString())) webSocket.cancel()
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    if (current(webSocket)) handleServerMessage(text)
+                    if (current(webSocket)) handleServerMessage(text, webSocket)
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-                    if (current(webSocket)) handleServerMessage(bytes.utf8())
+                    if (current(webSocket)) handleServerMessage(bytes.utf8(), webSocket)
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (!current(webSocket)) return
                     val code = response?.code
                     Log.w("PlusSocket", "failure http=$code type=${t.javaClass.simpleName}")
-                    if (!ready.get() && !useMinimalSetup.get() && useMinimalSetup.compareAndSet(false, true)) {
-                        Log.w("AirPilot", "Gemini Live setup failed before ready; retrying minimal setup")
-                        rotateSocket(immediate = true)
-                        return
-                    }
-                    if (!rotating && resumptionHandle != null && ready.get()) {
-                        val attempt = reconnectAttempts.getAndIncrement()
-                        if (attempt < MAX_RECONNECT_ATTEMPTS) {
-                            val delayMs = RECONNECT_BACKOFF_MS[attempt]
-                            Log.i("AirPilot", "Scheduling Gemini Live reconnect attempt ${attempt + 1} in ${delayMs}ms")
-                            runCatching {
-                                reconnectScheduler.schedule({
-                                    if (current(webSocket)) rotateSocket(immediate = true)
-                                }, delayMs, TimeUnit.MILLISECONDS)
-                            }.onFailure {
-                                callbacks.onError("Gemini Live reconnect failed: ${sanitizeError(t.message ?: t.javaClass.simpleName, apiKey)}")
-                            }
-                            return
-                        }
-                    }
+                    if (recover(webSocket, code == null || code in 500..599)) return
                     val detail = sanitizeError(t.message ?: t.javaClass.simpleName, apiKey)
                     callbacks.onError(if (code != null) "Gemini Live HTTP $code: $detail" else "Gemini Live error: $detail")
                 }
@@ -258,18 +242,55 @@ class GeminiLiveTransport(
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (!current(webSocket)) return
                     Log.i("PlusSocket", "closed code=$code")
-                    if (!ready.get() && !useMinimalSetup.get() && useMinimalSetup.compareAndSet(false, true)) {
-                        Log.w("AirPilot", "Gemini Live closed before setupComplete (code=$code); retrying minimal setup")
-                        rotateSocket(immediate = true)
-                        return
-                    }
+                    if (recover(webSocket, code in setOf(1000, 1001, 1006, 1011, 1012, 1013))) return
                     callbacks.onClosed()
                 }
             },
         )
+        ws = socket
+        setupDeadline = reconnectScheduler.schedule({
+            synchronized(this) {
+                if (current(socket) && !ready.get()) {
+                    Log.w("PlusSocket", "setup timeout")
+                    socket.cancel()
+                    if (!recover(socket, true)) callbacks.onError("Gemini Live setup timeout")
+                }
+            }
+        }, 25, TimeUnit.SECONDS)
+    }
+
+    // One owner per socket. Invalidate it before backoff, including on a failed resume.
+    @Synchronized
+    private fun recover(socket: WebSocket, transient: Boolean): Boolean {
+        if (!current(socket)) return true
+        setupDeadline?.cancel(false)
+        val wasReady = ready.getAndSet(false)
+        ws = null
+        if (!transient) return false
+        if (!audioStarted && useMinimalSetup.compareAndSet(false, true)) {
+            rotateSocket()
+            return true
+        }
+        if (wasReady && System.nanoTime() - readySinceNs >= TimeUnit.SECONDS.toNanos(30)) {
+            reconnectAttempts = 0
+        }
+        if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) return false
+        val delayMs = RECONNECT_BACKOFF_MS[reconnectAttempts++]
+        rotating = true
+        draining = false
+        Log.i("PlusSocket", "retry=$reconnectAttempts delayMs=$delayMs resume=${resumptionHandle != null}")
+        reconnectScheduler.schedule({
+            try {
+                connect()
+            } catch (e: Exception) {
+                if (!closed.get()) callbacks.onError("Gemini Live reconnect failed: ${e.javaClass.simpleName}")
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+        return true
     }
 
     fun sendAudioChunk(pcm16k: ByteArray): Boolean {
+        val socket = ws ?: return false
         if (closed.get() || !ready.get() || pcm16k.isEmpty()) return false
         val msg = JSONObject().put(
             "realtimeInput",
@@ -280,7 +301,7 @@ class GeminiLiveTransport(
                     .put("data", encodeBase64(pcm16k)),
             ),
         )
-        return ws?.send(msg.toString()) == true
+        return socket.send(msg.toString())
     }
 
     fun sendScreenFrame(
@@ -290,8 +311,9 @@ class GeminiLiveTransport(
         visualHash: Long = 0L,
         uiFingerprint: String = "",
     ): Boolean {
+        val socket = ws ?: return false
         if (closed.get() || !ready.get() || jpeg.isEmpty()) return false
-        val queued = ws?.queueSize() ?: 0L
+        val queued = socket.queueSize()
         networkMonitor?.recordQueueBytes(queued)
         val tier = networkMonitor?.currentTier() ?: NetworkTier.FAST
         val prev = lastFrameAtMs.get()
@@ -321,16 +343,18 @@ class GeminiLiveTransport(
                     .put("data", encodeBase64(jpeg)),
             ),
         )
-        return ws?.send(msg.toString()) == true
+        return socket.send(msg.toString())
     }
 
     fun sendTextContext(text: String) {
+        val socket = ws ?: return
         if (closed.get() || !ready.get() || text.isBlank()) return
         val msg = JSONObject().put("realtimeInput", JSONObject().put("text", text))
-        ws?.send(msg.toString())
+        socket.send(msg.toString())
     }
 
     fun sendToolResponse(callId: String, name: String, responseObj: JSONObject) {
+        val socket = ws ?: return
         if (closed.get() || !ready.get()) return
         val fnResp = JSONObject()
             .put("id", callId)
@@ -340,17 +364,17 @@ class GeminiLiveTransport(
             "toolResponse",
             JSONObject().put("functionResponses", JSONArray().put(fnResp)),
         )
-        ws?.send(payload.toString())
+        socket.send(payload.toString())
     }
 
-    internal fun handleServerMessage(raw: String) {
+    internal fun handleServerMessage(raw: String, source: WebSocket? = ws) {
         if (closed.get()) return
         val msg = runCatching { JSONObject(raw) }.getOrNull() ?: return
 
         msg.optJSONObject("error")?.let { err ->
             if (!ready.get() && !closed.get() && useMinimalSetup.compareAndSet(false, true)) {
                 Log.w("AirPilot", "Gemini Live setup rejected optional tuning; retrying minimal setup")
-                if (ws != null) rotateSocket(immediate = true)
+                if (ws != null) rotateSocket()
                 return
             }
             val detail = sanitizeError(err.optString("message", err.optString("status", "unknown")), apiKey)
@@ -361,19 +385,23 @@ class GeminiLiveTransport(
         val resumption = msg.optJSONObject("sessionResumptionUpdate") ?: msg.optJSONObject("session_resumption_update")
         if (resumption != null) {
             val handle = resumption.optString("newHandle", resumption.optString("new_handle", ""))
-            if (handle.isNotBlank()) resumptionHandle = handle
+            if (handle.isNotBlank() && resumption.optBoolean("resumable", true)) resumptionHandle = handle
         }
 
         if (msg.has("goAway") || msg.has("go_away")) {
             Log.i("PlusSocket", "goAway resumable=${resumptionHandle != null}")
-            if (resumptionHandle != null) rotateSocket(immediate = true)
+            draining = true
+        }
+        if (draining && resumptionHandle != null && ready.get()) {
+            rotateSocket()
+            return
         }
 
         if (msg.has("setupComplete") || msg.has("setup_complete")) {
             synchronized(this) {
-                if (closed.get()) return
-                ready.set(true)
-                reconnectAttempts.set(0)
+                if (closed.get() || source !== ws) return
+                setupDeadline?.cancel(false)
+                if (!ready.getAndSet(true)) readySinceNs = System.nanoTime()
                 Log.i("PlusSocket", "setupComplete rotating=$rotating")
                 rotating = false
                 if (!audioStarted) {
@@ -438,17 +466,17 @@ class GeminiLiveTransport(
     }
 
     @Synchronized
-    private fun rotateSocket(immediate: Boolean = true) {
+    private fun rotateSocket() {
         if (closed.get()) return
+        setupDeadline?.cancel(false)
+        draining = false
         ready.set(false)
         rotating = true
         Log.i("AirPilot", "Rotating Gemini Live WebSocket (minimal=${useMinimalSetup.get()}, resume=${resumptionHandle != null})")
         val old = ws
         ws = null
         old?.close(1000, "resuming")
-        if (immediate) {
-            connect()
-        }
+        connect()
     }
 
     @Synchronized
@@ -456,7 +484,7 @@ class GeminiLiveTransport(
         if (!closed.compareAndSet(false, true)) return
         ready.set(false)
         runCatching { reconnectScheduler.shutdownNow() }
-        ws?.close(1000, "session ended")
+        ws?.cancel()
         ws = null
     }
 

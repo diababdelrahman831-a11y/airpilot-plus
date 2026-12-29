@@ -53,6 +53,7 @@ import io.airpilot.android.update.AppUpdateManager
 import io.airpilot.android.wake.WakeWordService
 import io.airpilot.android.widget.AirPilotWidget
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -166,7 +167,10 @@ class AgentForegroundService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, error ->
+        Log.e("PlusSession", "session task failed type=${error.javaClass.simpleName}")
+        main.post { stopSession("Session task failed") }
+    })
     private lateinit var ax: ControlAccessibilityService
     private lateinit var screenBounds: Rect
 
@@ -258,50 +262,8 @@ class AgentForegroundService : Service() {
         ax.dismissEndAlert()
         WakeWordService.pauseForSession()
         active = this
-        AppLauncher.warmCacheAsync(applicationContext)
-        _status.value = getString(R.string.connecting)
-
-        val nm = getSystemService(NotificationManager::class.java)!!
-        nm.createNotificationChannel(
-            NotificationChannel("airpilot_session", getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW),
-        )
-        val stopPending = PendingIntent.getService(
-            this,
-            0,
-            Intent(this, javaClass).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE,
-        )
-        val note = Notification.Builder(this, "airpilot_session")
-            .setSmallIcon(R.drawable.ic_tile)
-            .setContentTitle(getString(R.string.session_active))
-            .setContentText(getString(R.string.session_tap_stop))
-            .setContentIntent(stopPending)
-            .setOngoing(true)
-            .build()
-
-        val fgTypes = resolveForegroundServiceTypes(
-            hasProjection = projection != null,
-            isLiveVoice = mode == SessionMode.GEMINI_LIVE,
-            sdkInt = Build.VERSION.SDK_INT,
-        )
-        if (fgTypes != 0) {
-            startForeground(1, note, fgTypes)
-        } else {
-            startForeground(1, note)
-        }
-
-        val screenOffFilter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
-            addAction(Intent.ACTION_SCREEN_ON)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(screenOffReceiver, screenOffFilter, RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(screenOffReceiver, screenOffFilter)
-        }
-        receiverRegistered = true
-        limits.start(scheduledTaskId != null)
         try {
+            enterForeground(projection != null, mode, scheduledTaskId != null)
             SpeakerLink.session(this, true)
             if (mode == SessionMode.GEMINI_LIVE) {
                 liveWake = getSystemService(android.os.PowerManager::class.java)!!
@@ -423,8 +385,53 @@ class AgentForegroundService : Service() {
             Log.e("AirPilot", "Failed to start session", e)
             stopSession("Startup failed: ${e.message ?: e.javaClass.simpleName}")
         }
-
         return START_NOT_STICKY
+    }
+
+    private fun enterForeground(hasProjection: Boolean, mode: SessionMode, scheduled: Boolean) {
+        AppLauncher.warmCacheAsync(applicationContext)
+        _status.value = getString(R.string.connecting)
+
+        val nm = getSystemService(NotificationManager::class.java)!!
+        nm.createNotificationChannel(
+            NotificationChannel("airpilot_session", getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW),
+        )
+        val stopPending = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, javaClass).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val note = Notification.Builder(this, "airpilot_session")
+            .setSmallIcon(R.drawable.ic_tile)
+            .setContentTitle(getString(R.string.session_active))
+            .setContentText(getString(R.string.session_tap_stop))
+            .setContentIntent(stopPending)
+            .setOngoing(true)
+            .build()
+
+        val fgTypes = resolveForegroundServiceTypes(
+            hasProjection = hasProjection,
+            isLiveVoice = mode == SessionMode.GEMINI_LIVE,
+            sdkInt = Build.VERSION.SDK_INT,
+        )
+        if (fgTypes != 0) {
+            startForeground(1, note, fgTypes)
+        } else {
+            startForeground(1, note)
+        }
+
+        val screenOffFilter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenOffReceiver, screenOffFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(screenOffReceiver, screenOffFilter)
+        }
+        receiverRegistered = true
+        limits.start(scheduled)
     }
 
     private fun startSmartVision(
@@ -525,7 +532,9 @@ class AgentForegroundService : Service() {
                         ov.setPillState(getString(R.string.listening), 0xff22d3ee.toInt())
                         _status.value = getString(R.string.listening)
                     }
-                    audioStreamer = AudioStreamer(scope, applicationContext) { pcm ->
+                    audioStreamer = AudioStreamer(scope, applicationContext, onFailure = {
+                        main.post { stopSession("Audio stream failed") }
+                    }) { pcm ->
                         VoiceLevels.pushPcm16(pcm, AudioStreamer.IN_SAMPLE_RATE)
                         liveTransport?.sendAudioChunk(pcm) == true
                     }.also {
@@ -672,25 +681,35 @@ class AgentForegroundService : Service() {
         if (active !== this) return
         active = null
         limits.cancel()
-        liveWake?.let { if (it.isHeld) it.release() }
+        scope.cancel()
+        releaseResource("wake") { liveWake?.let { if (it.isHeld) it.release() } }
         liveWake = null
-        SpeakerLink.session(this, false)
-        android.util.Log.i("PlusSession", "end timeout=$timedOut")
+        releaseResource("route") { SpeakerLink.session(this, false) }
         activeGestures = null
+        releaseResource("socket") { liveTransport?.close() }
+        liveTransport = null
+        releaseResource("audio") { audioStreamer?.close() }
+        audioStreamer = null
+        releaseResource("capture") { capturer?.close() }
+        capturer = null
         main.removeCallbacksAndMessages(null)
-        framePumpJob?.cancel()
-        fastPathJob?.cancel()
+        Log.i("PlusSession", "end timeout=$timedOut")
         liveFastPath?.reset()
         runCatching { orchestrator?.flushLiveMemory() }
-        orchestrator?.cancel()
-        liveTransport?.close()
-        audioStreamer?.close()
-        capturer?.close()
-        runCatching { tts?.stop(); tts?.shutdown() }
+        releaseResource("agent") { orchestrator?.cancel() }
+        releaseResource("ttsStop") { tts?.stop() }
+        releaseResource("tts") { tts?.shutdown() }
         if (receiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
             receiverRegistered = false
         }
+        releaseResource("session result") { finishSession(reason, timedOut) }
+        releaseResource("foreground") { stopForeground(STOP_FOREGROUND_REMOVE) }
+        releaseResource("wakeWord") { WakeWordService.onAgentSessionEnded(applicationContext) }
+        stopSelf()
+    }
+
+    private fun finishSession(reason: String?, timedOut: Boolean) {
         ax.clearBinding()
         val shownPill = if (reason != null && timedOut) overlay?.showEndPill(reason) == true else false
         if (!shownPill) overlay?.close()
@@ -726,14 +745,11 @@ class AgentForegroundService : Service() {
                 )
             }
         }
-        scope.cancel()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        WakeWordService.onAgentSessionEnded(applicationContext)
-        stopSelf()
     }
 
     override fun onDestroy() {
         stopSession()
+        scope.cancel()
         super.onDestroy()
     }
 
@@ -744,4 +760,12 @@ class AgentForegroundService : Service() {
         } else {
             intent?.getParcelableExtra(EXTRA_PROJECTION)
         }
+}
+
+internal inline fun releaseResource(name: String, release: () -> Unit) {
+    try {
+        release()
+    } catch (e: Exception) {
+        Log.e("PlusSession", "release failed resource=$name type=${e.javaClass.simpleName}")
+    }
 }
