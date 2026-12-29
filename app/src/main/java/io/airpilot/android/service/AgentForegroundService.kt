@@ -187,6 +187,7 @@ class AgentForegroundService : Service() {
     private var activeScheduledTaskId: String? = null
     private var scheduledStartedAtMs: Long = 0L
 
+    private var liveWake: android.os.PowerManager.WakeLock? = null
     private val limits by lazy { SessionLimits(this, main) {
         stopSession(getString(R.string.pill_timeout), timedOut = true)
     } }
@@ -300,9 +301,13 @@ class AgentForegroundService : Service() {
         }
         receiverRegistered = true
         limits.start(scheduledTaskId != null)
-        SpeakerLink.session(this, true)
-
         try {
+            SpeakerLink.session(this, true)
+            if (mode == SessionMode.GEMINI_LIVE) {
+                liveWake = getSystemService(android.os.PowerManager::class.java)!!
+                    .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "AirPilotPlus:Live")
+                    .apply { acquire() }
+            }
             val wm = ax.getSystemService(WindowManager::class.java)!!
             screenBounds = Rect(wm.maximumWindowMetrics.bounds)
             val density = resources.displayMetrics.densityDpi
@@ -520,10 +525,19 @@ class AgentForegroundService : Service() {
                         ov.setPillState(getString(R.string.listening), 0xff22d3ee.toInt())
                         _status.value = getString(R.string.listening)
                     }
-                    audioStreamer = AudioStreamer(scope) { pcm ->
+                    audioStreamer = AudioStreamer(scope, applicationContext) { pcm ->
                         VoiceLevels.pushPcm16(pcm, AudioStreamer.IN_SAMPLE_RATE)
-                        liveTransport?.sendAudioChunk(pcm)
-                    }.also { it.start() }
+                        liveTransport?.sendAudioChunk(pcm) == true
+                    }.also {
+                        try {
+                            it.start()
+                        } catch (e: Exception) {
+                            it.close()
+                            android.util.Log.e("PlusSession", "Audio init failed: ${e.javaClass.simpleName}")
+                            main.post { stopSession("Audio initialization failed") }
+                            return
+                        }
+                    }
 
                     framePumpJob = scope.launch {
 
@@ -658,6 +672,8 @@ class AgentForegroundService : Service() {
         if (active !== this) return
         active = null
         limits.cancel()
+        liveWake?.let { if (it.isHeld) it.release() }
+        liveWake = null
         SpeakerLink.session(this, false)
         android.util.Log.i("PlusSession", "end timeout=$timedOut")
         activeGestures = null

@@ -5,27 +5,90 @@
 package io.airpilot.android.capture
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.log10
+
+/** AudioTrack and the write counter both count mono frames modulo 2^32 since flush. */
+internal class SpeakerGate {
+    private companion object {
+        const val TAIL_MS = 400L
+    }
+
+    private var written = 0
+    private var pending = false
+    var drainedAt: Long? = null
+        private set
+    var writing = false
+    var gated = false
+        private set
+
+    fun wrote(bytes: Int) {
+        if (bytes > 0) {
+            written += bytes / 2
+            pending = true
+            drainedAt = null
+        }
+    }
+
+    fun flush(now: Long) {
+        written = 0
+        if (pending && gated) drainedAt = now
+        pending = false
+    }
+
+    fun update(output: Int?, head: Int, now: Long): Boolean {
+        val speaker = output == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        if (!speaker) drainedAt = null
+        if (pending && written - head <= 0) {
+            pending = false
+            if (speaker) drainedAt = now
+        }
+        gated = speaker && (writing || pending || drainedAt?.let { now - it < TAIL_MS } == true)
+        return gated
+    }
+}
+
+/** Accumulate only chunks accepted by the Live socket. Never store speech. */
+internal class PcmPower {
+    var samples = 0L
+        private set
+    private var squares = 0L
+
+    fun add(pcm: ByteArray, size: Int = pcm.size) {
+        for (i in 1 until size step 2) {
+            val sample = (pcm[i].toInt() shl 8) or (pcm[i - 1].toInt() and 255)
+            squares += sample * sample
+        }
+        samples += size / 2
+    }
+
+    fun dbfs() = if (samples == 0L) null else 10.0 * log10(squares.toDouble() / samples / (32768.0 * 32768.0))
+}
 
 /**
- * Full-duplex PCM16LE audio streamer for Gemini Live Mode:
+ * PCM16LE audio streamer for Gemini Live, half-duplex on the loudspeaker only.
  * - Captures 16 kHz mono microphone PCM chunks
  * - Plays back 24 kHz mono assistant PCM audio with instant barge-in flush
  */
 class AudioStreamer(
     private val scope: CoroutineScope,
-    private val onMicChunk: (ByteArray) -> Unit,
+    private val context: Context,
+    private val onMicChunk: (ByteArray) -> Boolean,
 ) : AutoCloseable {
     companion object {
         const val IN_SAMPLE_RATE = 16_000
@@ -33,7 +96,31 @@ class AudioStreamer(
         internal const val CHUNK_BYTES = 1280 // 40 ms of 16 kHz 16-bit mono PCM
     }
 
+    private val gate = SpeakerGate()
+    @Volatile private var communicationOutput: Int? = null
     private var recorder: AudioRecord? = null
+    private var removeRouteListener: (() -> Unit)? = null
+
+    @android.annotation.TargetApi(31)
+    private fun followSpeaker(rec: AudioRecord) {
+        val manager = context.getSystemService(AudioManager::class.java) ?: return
+        fun applyInput(output: AudioDeviceInfo?) {
+            if (closed) return
+            communicationOutput = output?.type
+            val bottom = if (output?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER &&
+                manager.mode == AudioManager.MODE_NORMAL) {
+                manager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
+                    it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC && it.address == "bottom"
+                }
+            } else null
+            val accepted = rec.setPreferredDevice(bottom)
+            Log.i("PlusSession", "preferredInput=${bottom?.id} accepted=$accepted")
+        }
+        val listener = AudioManager.OnCommunicationDeviceChangedListener { applyInput(it) }
+        manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
+        removeRouteListener = { manager.removeOnCommunicationDeviceChangedListener(listener) }
+        applyInput(manager.communicationDevice)
+    }
     private var aec: AcousticEchoCanceler? = null
     private var player: AudioTrack? = null
     private var captureJob: Job? = null
@@ -43,7 +130,7 @@ class AudioStreamer(
     @SuppressLint("MissingPermission")
     fun start() {
         if (closed) return
-        startPlayback()
+        val track = startPlayback()
         val minBuf = AudioRecord.getMinBufferSize(
             IN_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
@@ -62,23 +149,54 @@ class AudioStreamer(
             error("AudioRecord failed to initialize")
         }
         recorder = rec
+        if (android.os.Build.VERSION.SDK_INT >= 31) followSpeaker(rec)
         if (AcousticEchoCanceler.isAvailable()) {
             aec = runCatching { AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true } }.getOrNull()
         }
         rec.startRecording()
+        check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        Log.i("PlusSession", "recordSession=${rec.audioSessionId} aec=${aec?.enabled}")
 
         captureJob = scope.launch(Dispatchers.IO) {
             val buf = ByteArray(CHUNK_BYTES)
+            var raw = PcmPower()
+            var sent = PcmPower()
             while (isActive && !closed) {
                 val read = rec.read(buf, 0, buf.size)
-                if (read > 0 && !muted) {
-                    onMicChunk(buf.copyOf(read))
+                if (read <= 0 || closed) continue
+                val output = track.routedDevice?.type ?: communicationOutput
+                val previous = gate.gated
+                val now = SystemClock.elapsedRealtime()
+                val tailMs: Long?
+                val suppress = synchronized(gate) {
+                    val active = gate.update(output, track.playbackHeadPosition, now)
+                    tailMs = gate.drainedAt?.let { now - it }
+                    active
+                }
+                if (suppress != previous) {
+                    if (suppress) {
+                        Log.i("PlusSession", "speakerGate=closed mic=${rec.routedDevice?.id}")
+                    } else {
+                        Log.i(
+                            "PlusSession",
+                            "speakerGate=open tailMs=$tailMs samples=${sent.samples} " +
+                                "rawRmsDbfs=${raw.dbfs()} sentRmsDbfs=${sent.dbfs()}",
+                        )
+                        raw = PcmPower()
+                        sent = PcmPower()
+                    }
+                }
+                if (muted) continue
+                val pcm = if (suppress) ByteArray(read) else buf.copyOf(read)
+                if (onMicChunk(pcm) && suppress) {
+                    raw.add(buf, read)
+                    sent.add(pcm)
                 }
             }
         }
     }
 
-    private fun startPlayback() {
+    private fun startPlayback(): AudioTrack {
         val minOut = AudioTrack.getMinBufferSize(
             OUT_SAMPLE_RATE,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -102,41 +220,65 @@ class AudioStreamer(
             .setBufferSizeInBytes(minOut * 2)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        track.play()
         player = track
+        track.play()
+        Log.i("PlusSession", "playSession=${track.audioSessionId}")
+        return track
     }
 
     fun playPcm24k(pcm: ByteArray) {
         if (closed || pcm.isEmpty()) return
         runCatching {
-            player?.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+            val track = player ?: return
+            // Serialize writes with flush, but never block the capture loop on a write.
+            synchronized(track) {
+                synchronized(gate) { gate.writing = true }
+                var n = 0
+                try {
+                    n = track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                    if (n != pcm.size) Log.w("PlusSession", "playback wrote=$n expected=${pcm.size}")
+                } finally {
+                    synchronized(gate) {
+                        gate.wrote(n)
+                        gate.writing = false
+                    }
+                }
+            }
         }.onFailure { Log.w("AirPilot", "Audio playback write failed", it) }
     }
 
     /** Immediately drops queued assistant audio when the user interrupts (barge-in). */
     fun flushPlayback() {
         runCatching {
-            player?.pause()
-            player?.flush()
-            player?.play()
+            val track = player ?: return
+            track.pause() // Unblock any outstanding write first.
+            synchronized(track) {
+                synchronized(gate) {
+                    track.flush()
+                    gate.flush(SystemClock.elapsedRealtime())
+                }
+                track.play()
+            }
         }
     }
 
     override fun close() {
         if (closed) return
         closed = true
+        removeRouteListener?.invoke()
+        removeRouteListener = null
         captureJob?.cancel()
         runCatching { aec?.release() }
         runCatching {
             recorder?.stop()
-            recorder?.release()
         }
+        runCatching { recorder?.release() }
         runCatching {
             player?.pause()
             player?.flush()
             player?.stop()
-            player?.release()
         }
+        runCatching { player?.release() }
         aec = null
         recorder = null
         player = null

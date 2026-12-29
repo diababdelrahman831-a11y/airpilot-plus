@@ -4,8 +4,11 @@
 
 package io.airpilot.android
 
+import android.media.AudioDeviceInfo
 import io.airpilot.android.capture.AudioStreamer
+import io.airpilot.android.capture.PcmPower
 import io.airpilot.android.capture.ScreenCapturer
+import io.airpilot.android.capture.SpeakerGate
 import io.airpilot.android.providers.GeminiLiveTransport
 import io.airpilot.android.providers.NetworkQualityMonitor
 import io.airpilot.android.providers.NetworkTier
@@ -17,6 +20,70 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FramePipelineAndBackpressureTest {
+    private val speaker = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+
+    @Test
+    fun speakerGateWaitsForTheLastFrameThenExactly400Ms() {
+        val gate = SpeakerGate()
+        assertFalse(gate.update(speaker, 0, 0))
+        gate.writing = true
+        assertTrue(gate.update(speaker, 0, 1))
+        gate.wrote(4800)
+        gate.writing = false
+        assertTrue(gate.update(speaker, 2399, 1000))
+        assertTrue(gate.update(speaker, 2400, 1040))
+        assertTrue(gate.update(speaker, 2400, 1439))
+        assertFalse(gate.update(speaker, 2400, 1440))
+        assertFalse(gate.update(speaker, 2400, 2040))
+    }
+
+    @Test
+    fun newPlaybackExtendsTailAndFlushResetsFrameAccounting() {
+        val gate = SpeakerGate()
+        gate.wrote(200)
+        assertTrue(gate.update(speaker, 100, 100))
+        gate.wrote(600)
+        assertTrue(gate.update(speaker, 250, 500))
+        gate.flush(510)
+        assertTrue(gate.update(speaker, 0, 909))
+        assertFalse(gate.update(speaker, 0, 910))
+        gate.wrote(-1)
+        gate.wrote(0)
+        assertFalse(gate.update(speaker, 0, 920))
+        gate.wrote(8)
+        assertTrue(gate.update(speaker, 4, 1000))
+        assertFalse(gate.update(speaker, 4, 1400))
+    }
+
+    @Test
+    fun otherRoutesBypassPlaybackAndCancelSpeakerTail() {
+        for (output in listOf(
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_USB_HEADSET, null,
+        )) {
+            val gate = SpeakerGate()
+            gate.wrote(200)
+            assertTrue(gate.update(speaker, 1, 1))
+            assertFalse(gate.update(output, 10, 2))
+            assertTrue(gate.update(speaker, 100, 3))
+            assertFalse(gate.update(output, 100, 4))
+            assertFalse(gate.update(speaker, 100, 5))
+        }
+    }
+
+    @Test
+    fun pcmPowerUsesActualSamplesAndReportsDigitalSilence() {
+        val power = PcmPower()
+        assertEquals(null, power.dbfs())
+        power.add(ByteArray(6))
+        assertEquals(Double.NEGATIVE_INFINITY, power.dbfs()!!, 0.0)
+        power.add(byteArrayOf(0, -128, -1, 127), 2)
+        assertEquals(4L, power.samples)
+        assertEquals(-6.0206, power.dbfs()!!, 0.0001)
+    }
+
     @Test
     fun screenCapturerScalesDefault720AndLowBandwidth512WithEvenDims() {
         val (dw, dh) = ScreenCapturer.scaledDimensions(1080, 2400)
@@ -99,6 +166,7 @@ class FramePipelineAndBackpressureTest {
 
         val vad = tuned.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection")
         assertEquals(450, vad.getInt("silenceDurationMs"))
+        assertEquals("START_SENSITIVITY_LOW", vad.getString("startOfSpeechSensitivity"))
         assertEquals("END_SENSITIVITY_HIGH", vad.getString("endOfSpeechSensitivity"))
 
         val minimal = GeminiLiveTransport.buildSetupPayload(
@@ -224,6 +292,30 @@ class FramePipelineAndBackpressureTest {
         transport.handleServerMessage("""{"error":{"message":"Invalid API key"}}""")
         assertEquals(1, errors.size)
         transport.close()
+    }
+
+    @Test
+    fun repeatedSetupDoesNotStartAudioTwice() {
+        var starts = 0
+        val transport = GeminiLiveTransport(
+            model = "gemini-live-1",
+            apiKey = "fake",
+            callbacks = object : GeminiLiveTransport.Callbacks {
+                override fun onReady() { starts++ }
+                override fun onAudioOut(pcm24k: ByteArray) = Unit
+                override fun onTranscript(text: String) = Unit
+                override fun onInterrupted() = Unit
+                override fun onToolCall(callId: String, name: String, args: JSONObject) = Unit
+                override fun onError(message: String) { error(message) }
+                override fun onClosed() = Unit
+            },
+        )
+        transport.handleServerMessage("""{"setupComplete":{}}""")
+        transport.handleServerMessage("""{"setup_complete":{}}""")
+        assertEquals(1, starts)
+        transport.close()
+        transport.handleServerMessage("""{"setupComplete":{}}""")
+        assertEquals(1, starts)
     }
 
     @Test

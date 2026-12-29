@@ -106,6 +106,7 @@ class GeminiLiveTransport(
                     "automaticActivityDetection",
                     JSONObject()
                         .put("disabled", false)
+                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_LOW")
                         .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
                         .put("silenceDurationMs", 450),
                 )
@@ -174,6 +175,12 @@ class GeminiLiveTransport(
 
     internal fun isUsingMinimalSetup(): Boolean = useMinimalSetup.get()
 
+    private var audioStarted = false
+
+    @Synchronized
+    private fun current(socket: WebSocket) = !closed.get() && socket === ws
+
+    @Synchronized
     fun connect() {
         if (closed.get()) return
         if (apiKey.isBlank()) {
@@ -190,6 +197,7 @@ class GeminiLiveTransport(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (!current(webSocket)) return
                     val sysPrompt = if (memoryBlock.isNotBlank()) {
                         "${PromptBuilder.GEMINI_LIVE_SYSTEM_PROMPT}\n\n$memoryBlock"
                     } else {
@@ -206,16 +214,17 @@ class GeminiLiveTransport(
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
-                    handleServerMessage(text)
+                    if (current(webSocket)) handleServerMessage(text)
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: okio.ByteString) {
-                    handleServerMessage(bytes.utf8())
+                    if (current(webSocket)) handleServerMessage(bytes.utf8())
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    if (closed.get()) return
+                    if (!current(webSocket)) return
                     val code = response?.code
+                    Log.w("PlusSocket", "failure http=$code type=${t.javaClass.simpleName}")
                     if (!ready.get() && !useMinimalSetup.get() && useMinimalSetup.compareAndSet(false, true)) {
                         Log.w("AirPilot", "Gemini Live setup failed before ready; retrying minimal setup")
                         rotateSocket(immediate = true)
@@ -227,7 +236,9 @@ class GeminiLiveTransport(
                             val delayMs = RECONNECT_BACKOFF_MS[attempt]
                             Log.i("AirPilot", "Scheduling Gemini Live reconnect attempt ${attempt + 1} in ${delayMs}ms")
                             runCatching {
-                                reconnectScheduler.schedule({ rotateSocket(immediate = true) }, delayMs, TimeUnit.MILLISECONDS)
+                                reconnectScheduler.schedule({
+                                    if (current(webSocket)) rotateSocket(immediate = true)
+                                }, delayMs, TimeUnit.MILLISECONDS)
                             }.onFailure {
                                 callbacks.onError("Gemini Live reconnect failed: ${sanitizeError(t.message ?: t.javaClass.simpleName, apiKey)}")
                             }
@@ -238,8 +249,15 @@ class GeminiLiveTransport(
                     callbacks.onError(if (code != null) "Gemini Live HTTP $code: $detail" else "Gemini Live error: $detail")
                 }
 
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    if (!current(webSocket)) return
+                    Log.i("PlusSocket", "closing code=$code")
+                    webSocket.close(1000, null)
+                }
+
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    if (closed.get() || rotating) return
+                    if (!current(webSocket)) return
+                    Log.i("PlusSocket", "closed code=$code")
                     if (!ready.get() && !useMinimalSetup.get() && useMinimalSetup.compareAndSet(false, true)) {
                         Log.w("AirPilot", "Gemini Live closed before setupComplete (code=$code); retrying minimal setup")
                         rotateSocket(immediate = true)
@@ -251,8 +269,8 @@ class GeminiLiveTransport(
         )
     }
 
-    fun sendAudioChunk(pcm16k: ByteArray) {
-        if (closed.get() || !ready.get() || pcm16k.isEmpty()) return
+    fun sendAudioChunk(pcm16k: ByteArray): Boolean {
+        if (closed.get() || !ready.get() || pcm16k.isEmpty()) return false
         val msg = JSONObject().put(
             "realtimeInput",
             JSONObject().put(
@@ -262,7 +280,7 @@ class GeminiLiveTransport(
                     .put("data", encodeBase64(pcm16k)),
             ),
         )
-        ws?.send(msg.toString())
+        return ws?.send(msg.toString()) == true
     }
 
     fun sendScreenFrame(
@@ -313,7 +331,7 @@ class GeminiLiveTransport(
     }
 
     fun sendToolResponse(callId: String, name: String, responseObj: JSONObject) {
-        if (closed.get()) return
+        if (closed.get() || !ready.get()) return
         val fnResp = JSONObject()
             .put("id", callId)
             .put("name", name)
@@ -347,14 +365,22 @@ class GeminiLiveTransport(
         }
 
         if (msg.has("goAway") || msg.has("go_away")) {
+            Log.i("PlusSocket", "goAway resumable=${resumptionHandle != null}")
             if (resumptionHandle != null) rotateSocket(immediate = true)
         }
 
         if (msg.has("setupComplete") || msg.has("setup_complete")) {
-            val wasReady = ready.getAndSet(true)
-            rotating = false
-            reconnectAttempts.set(0)
-            if (!wasReady) callbacks.onReady()
+            synchronized(this) {
+                if (closed.get()) return
+                ready.set(true)
+                reconnectAttempts.set(0)
+                Log.i("PlusSocket", "setupComplete rotating=$rotating")
+                rotating = false
+                if (!audioStarted) {
+                    audioStarted = true
+                    callbacks.onReady()
+                }
+            }
             return
         }
 
@@ -374,6 +400,7 @@ class GeminiLiveTransport(
 
         val serverContent = msg.optJSONObject("serverContent") ?: msg.optJSONObject("server_content") ?: return
         if (serverContent.optBoolean("interrupted", false)) {
+            Log.i("PlusSocket", "interrupted")
             callbacks.onInterrupted()
             return
         }
@@ -385,6 +412,7 @@ class GeminiLiveTransport(
             serverContent.optBoolean("generationComplete", false) ||
             serverContent.optBoolean("generation_complete", false)
         if (inText.isNotEmpty() || turnComplete) {
+            Log.i("PlusSocket", "inputText=${inText.isNotEmpty()} complete=$turnComplete")
             callbacks.onUserTranscript(inText, turnComplete)
         }
 
@@ -409,8 +437,10 @@ class GeminiLiveTransport(
         }
     }
 
+    @Synchronized
     private fun rotateSocket(immediate: Boolean = true) {
-        if (closed.get() || rotating) return
+        if (closed.get()) return
+        ready.set(false)
         rotating = true
         Log.i("AirPilot", "Rotating Gemini Live WebSocket (minimal=${useMinimalSetup.get()}, resume=${resumptionHandle != null})")
         val old = ws
@@ -421,6 +451,7 @@ class GeminiLiveTransport(
         }
     }
 
+    @Synchronized
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         ready.set(false)
