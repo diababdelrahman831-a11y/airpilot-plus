@@ -275,6 +275,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        io.airpilot.android.service.SpeakerLink.preview(this, true)
         updateDialog?.resumePendingInstallIfReady()
         val cachedUpdate = updateManager.loadPendingUpdate(AppUpdateManager.installedVersionName(this))
         if (cachedUpdate != null) {
@@ -311,6 +312,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         syncRecentsShield()
+        io.airpilot.android.service.SpeakerLink.preview(this, false)
         super.onPause()
     }
 
@@ -351,6 +353,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun triggerUpdateCheck(force: Boolean, notifyUpToDate: Boolean = false) {
+        // Official releases have a different package and signing identity.
+        if (packageName == "io.airpilot.android.plus") return
         val currentVersion = AppUpdateManager.installedVersionName(this)
         updateScope.launch {
             val found = updateManager.checkForUpdate(currentVersion = currentVersion, force = force)
@@ -858,7 +862,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showOverflowMenu() {
-        val currentVer = AppUpdateManager.installedVersionName(this)
+
         val hero = DarkSheets.GridOption(
             id = "providers",
             iconRes = R.drawable.ic_key,
@@ -884,7 +888,7 @@ class MainActivity : ComponentActivity() {
             DarkSheets.GridOption("replay", R.drawable.ic_menu_replay, getString(R.string.menu_replay_setup), "Setup guide", 0xff94a3b8.toInt()),
         )
         val footerItems = listOf(
-            DarkSheets.GridOption("check_update", R.drawable.ic_menu_update, "v$currentVer"),
+            DarkSheets.GridOption("duration", R.drawable.ic_menu_schedule, "مدة الجلسة"),
             DarkSheets.GridOption("github", R.drawable.ic_menu_code, "GitHub"),
         )
         DarkSheets.showGridMenuSheet(
@@ -907,10 +911,7 @@ class MainActivity : ComponentActivity() {
                 "memory" -> startActivity(Intent(this, MemoryActivity::class.java))
                 "mcp" -> Toast.makeText(this, getString(R.string.menu_mcp_soon_toast), Toast.LENGTH_SHORT).show()
                 "keep_alive" -> showKeepAliveSheet(needsReconnect = currentAccessibilityState() != AccessibilityState.CONNECTED)
-                "check_update" -> {
-                    Toast.makeText(this, getString(R.string.update_checking), Toast.LENGTH_SHORT).show()
-                    triggerUpdateCheck(force = true, notifyUpToDate = true)
-                }
+                "duration" -> showDurationSettings(this)
                 "widget" -> {
                     if (!AirPilotWidget.requestPin(this)) {
                         Toast.makeText(this, "Pin widgets from your launcher's widget drawer", Toast.LENGTH_SHORT).show()

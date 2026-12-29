@@ -254,6 +254,11 @@ class ScreenCapturer(
         synchronized(encodeLock) {
             if (closed) return
             val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return
+            if (io.airpilot.android.service.screenUnavailable(context)) {
+                latest.set(null)
+                image.close()
+                return
+            }
             try {
                 val now = System.currentTimeMillis()
                 val shouldForce = forced || forceNextEncode || pendingFresh.get() != null

@@ -420,6 +420,7 @@ class AgentOrchestrator(
     }
 
     suspend fun executeLiveToolCall(name: String, args: JSONObject): JSONObject {
+        if (io.airpilot.android.service.screenUnavailable(service)) return JSONObject().put("ok", false).put("error", "Screen locked")
         val action = ActionParser.parseToolCall(name, args)
             ?: return JSONObject().put("ok", false).put("error", "Unsupported tool or invalid args: $name")
         val fastHit = checkRecentFastPathHit(action)
@@ -503,6 +504,7 @@ class AgentOrchestrator(
             (action is AgentAction.PressKey && action.key.equals("home", ignoreCase = true))
 
     suspend fun executeAction(action: AgentAction): ActionOutcome {
+        if (io.airpilot.android.service.screenUnavailable(service)) return ActionOutcome(false, "Screen locked", mutatesScreen = false)
         if (cancelled.get()) return ActionOutcome(false, "Cancelled", mutatesScreen = false)
         val target = service.currentTarget()
 

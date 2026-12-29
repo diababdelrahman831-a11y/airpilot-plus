@@ -11,7 +11,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "io.airpilot.android"
+        applicationId = "io.airpilot.android.plus"
         minSdk = 30
         targetSdk = 36
         versionCode = 12

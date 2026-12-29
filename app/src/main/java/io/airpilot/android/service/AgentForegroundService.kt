@@ -76,8 +76,7 @@ class AgentForegroundService : Service() {
         const val EXTRA_TASK = "task"
         const val EXTRA_STAY_IN_APP = "stay_in_app"
         const val EXTRA_SCHEDULED_TASK_ID = "scheduled_task_id"
-        private const val SESSION_MAX_MS = 10 * 60 * 1000L
-        private const val SCHEDULED_SESSION_MAX_MS = 2 * 60 * 1000L
+
 
         fun scheduledTaskIntent(context: Context, task: ScheduledTask): Intent {
             val cfg = runCatching { ProviderStore(context).load() }.getOrNull()
@@ -188,9 +187,22 @@ class AgentForegroundService : Service() {
     private var activeScheduledTaskId: String? = null
     private var scheduledStartedAtMs: Long = 0L
 
+    private val limits by lazy { SessionLimits(this, main) {
+        stopSession(getString(R.string.pill_timeout), timedOut = true)
+    } }
+
+    fun wouldExpire(manual: Int, scheduled: Int) =
+        limits.expired(if (activeScheduledTaskId == null) manual else scheduled)
+
+    fun applyLimits() {
+        if (active === this) limits.reschedule(activeScheduledTaskId != null)
+    }
+
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            stopSession("Screen locked")
+            if (intent.action == Intent.ACTION_SCREEN_OFF && SessionLimits.stopOnLock(context)) {
+                stopSession("Screen locked")
+            } else applyLimits()
         }
     }
 
@@ -277,7 +289,9 @@ class AgentForegroundService : Service() {
             startForeground(1, note)
         }
 
-        val screenOffFilter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        val screenOffFilter = IntentFilter(Intent.ACTION_SCREEN_OFF).apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(screenOffReceiver, screenOffFilter, RECEIVER_NOT_EXPORTED)
         } else {
@@ -285,6 +299,8 @@ class AgentForegroundService : Service() {
             registerReceiver(screenOffReceiver, screenOffFilter)
         }
         receiverRegistered = true
+        limits.start(scheduledTaskId != null)
+        SpeakerLink.session(this, true)
 
         try {
             val wm = ax.getSystemService(WindowManager::class.java)!!
@@ -391,8 +407,7 @@ class AgentForegroundService : Service() {
             if (!stayInApp) {
                 ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
             }
-            val maxMs = if (scheduledTaskId != null) SCHEDULED_SESSION_MAX_MS else SESSION_MAX_MS
-            main.postDelayed({ stopSession(getString(R.string.pill_timeout), timedOut = true) }, maxMs)
+
 
             if (mode == SessionMode.GEMINI_LIVE) {
                 startGeminiLive(config, brain, cap, ov, memoryEngine, runtimeBlock)
@@ -511,7 +526,12 @@ class AgentForegroundService : Service() {
                     }.also { it.start() }
 
                     framePumpJob = scope.launch {
+
                         while (isActive) {
+                            if (screenUnavailable(this@AgentForegroundService)) {
+                                delay(1000L)
+                                continue
+                            }
                             networkMonitor?.let { nm ->
                                 nm.refreshFromSystem()
                                 liveTransport?.queueSizeBytes()?.let(nm::recordQueueBytes)
@@ -545,6 +565,7 @@ class AgentForegroundService : Service() {
                 }
 
                 override fun onUserTranscript(text: String, isFinal: Boolean) {
+                    if (screenUnavailable(this@AgentForegroundService)) return
                     val utterance = fastPath.appendChunk(text, isFinal)
                     if (utterance.isBlank()) return
                     if (isFinal) {
@@ -636,6 +657,9 @@ class AgentForegroundService : Service() {
     fun stopSession(reason: String? = null, timedOut: Boolean = false) {
         if (active !== this) return
         active = null
+        limits.cancel()
+        SpeakerLink.session(this, false)
+        android.util.Log.i("PlusSession", "end timeout=$timedOut")
         activeGestures = null
         main.removeCallbacksAndMessages(null)
         framePumpJob?.cancel()

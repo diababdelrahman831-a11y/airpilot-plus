@@ -150,6 +150,10 @@ class AccessibilityScreenCapturer(
     }
 
     private fun requestCapture(forced: Boolean) {
+        if (io.airpilot.android.service.screenUnavailable(service)) {
+            latest.set(null)
+            return
+        }
         if (closed) return
         val now = System.currentTimeMillis()
         val delayMs = nextAllowedCaptureDelayMs(
