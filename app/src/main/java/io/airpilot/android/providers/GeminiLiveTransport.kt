@@ -8,6 +8,7 @@ import android.util.Base64
 import android.util.Log
 import io.airpilot.android.agent.ActionParser
 import io.airpilot.android.agent.PromptBuilder
+import io.airpilot.android.capture.LiveMediaGuard
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -33,7 +34,7 @@ import java.util.concurrent.atomic.AtomicLong
  * - Low-latency VAD, mediaResolution, sliding-window context compression & safe setup fallback
  * - Session resumption with exponential backoff reconnect
  */
-class GeminiLiveTransport(
+internal class GeminiLiveTransport(
     private val model: String,
     private val apiKey: String,
     private val baseUrl: String = ProviderType.GEMINI.defaultBaseUrl,
@@ -42,6 +43,7 @@ class GeminiLiveTransport(
     private val memoryBlock: String = "",
     private val mediaResolution: String? = DEFAULT_MEDIA_RESOLUTION,
     private val networkMonitor: NetworkQualityMonitor? = null,
+    private val media: LiveMediaGuard? = null,
 ) : AutoCloseable {
 
     interface Callbacks {
@@ -289,7 +291,7 @@ class GeminiLiveTransport(
         return true
     }
 
-    fun sendAudioChunk(pcm16k: ByteArray): Boolean {
+    fun sendAudioChunk(pcm16k: ByteArray, ticket: LiveMediaGuard.Permit): Boolean {
         val socket = ws ?: return false
         if (closed.get() || !ready.get() || pcm16k.isEmpty()) return false
         val msg = JSONObject().put(
@@ -300,12 +302,15 @@ class GeminiLiveTransport(
                     .put("mimeType", "audio/pcm;rate=16000")
                     .put("data", encodeBase64(pcm16k)),
             ),
-        )
-        return socket.send(msg.toString())
+        ).toString()
+        return media?.enqueue(ticket, audio = true) {
+            !closed.get() && ready.get() && socket === ws && socket.send(msg)
+        } == true
     }
 
     fun sendScreenFrame(
         jpeg: ByteArray,
+        capturedAtMs: Long,
         nowMs: Long = System.currentTimeMillis(),
         force: Boolean = false,
         visualHash: Long = 0L,
@@ -313,6 +318,8 @@ class GeminiLiveTransport(
     ): Boolean {
         val socket = ws ?: return false
         if (closed.get() || !ready.get() || jpeg.isEmpty()) return false
+        val ticket = media?.permit() ?: return false
+        if (capturedAtMs <= ticket.sinceMs) return false
         val queued = socket.queueSize()
         networkMonitor?.recordQueueBytes(queued)
         val tier = networkMonitor?.currentTier() ?: NetworkTier.FAST
@@ -343,7 +350,10 @@ class GeminiLiveTransport(
                     .put("data", encodeBase64(jpeg)),
             ),
         )
-        return socket.send(msg.toString())
+        val encoded = msg.toString()
+        return media.enqueue(ticket, audio = false) {
+            !closed.get() && ready.get() && socket === ws && socket.send(encoded)
+        }
     }
 
     fun sendTextContext(text: String) {

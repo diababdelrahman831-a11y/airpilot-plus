@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.log10
@@ -86,11 +87,12 @@ internal class PcmPower {
  * - Captures 16 kHz mono microphone PCM chunks
  * - Plays back 24 kHz mono assistant PCM audio with instant barge-in flush
  */
-class AudioStreamer(
+internal class AudioStreamer(
     private val scope: CoroutineScope,
     private val context: Context,
+    private val media: LiveMediaGuard,
     private val onFailure: () -> Unit,
-    private val onMicChunk: (ByteArray) -> Boolean,
+    private val onMicChunk: (ByteArray, LiveMediaGuard.Permit) -> Boolean,
 ) : AutoCloseable {
     companion object {
         const val IN_SAMPLE_RATE = 16_000
@@ -159,10 +161,6 @@ class AudioStreamer(
             aec = runCatching { AcousticEchoCanceler.create(rec.audioSessionId) }.getOrNull()
             runCatching { aec?.enabled = true }
         }
-        rec.startRecording()
-        check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-        Log.i("PlusSession", "recordSession=${rec.audioSessionId} aec=${aec?.enabled}")
-
         val errors = CoroutineExceptionHandler { _, cause ->
             if (!closed) {
                 Log.e("PlusSession", "capture failed type=${cause.javaClass.simpleName}")
@@ -173,7 +171,27 @@ class AudioStreamer(
             val buf = ByteArray(CHUNK_BYTES)
             var raw = PcmPower()
             var sent = PcmPower()
+            var recording: LiveMediaGuard.Permit? = null
             while (isActive && !closed) {
+                // A rapid loss/gain also discards the old native recording buffer.
+                val ticket = media.beforeRead()
+                if (ticket !== recording) synchronized(rec) {
+                    if (closed) return@launch
+                    if (recording != null) {
+                        rec.stop()
+                        Log.i("PlusSession", "recordPaused session=${rec.audioSessionId}")
+                    }
+                    if (ticket != null) {
+                        rec.startRecording()
+                        check(rec.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+                        Log.i("PlusSession", "recordSession=${rec.audioSessionId} aec=${aec?.enabled}")
+                    }
+                    recording = ticket
+                }
+                if (ticket == null) {
+                    delay(100)
+                    continue
+                }
                 val read = rec.read(buf, 0, buf.size)
                 if (closed || !isActive) break
                 checkRead(read)
@@ -201,7 +219,7 @@ class AudioStreamer(
                 }
                 if (muted) continue
                 val pcm = if (suppress) ByteArray(read) else buf.copyOf(read)
-                if (onMicChunk(pcm) && suppress) {
+                if (onMicChunk(pcm, ticket) && suppress) {
                     raw.add(buf, read)
                     sent.add(pcm)
                 }
@@ -245,7 +263,7 @@ class AudioStreamer(
             val track = player ?: return
             // Serialize writes with flush, but never block the capture loop on a write.
             synchronized(track) {
-                if (closed) return
+                if (closed || media.permit() == null) return
                 synchronized(gate) { gate.writing = true }
                 var n = 0
                 try {
@@ -287,10 +305,12 @@ class AudioStreamer(
         removeRouteListener = null
         captureJob?.cancel()
         runCatching { aec?.release() }
-        runCatching {
-            recorder?.stop()
+        recorder?.let { rec ->
+            synchronized(rec) {
+                runCatching { rec.stop() }
+                runCatching { rec.release() }
+            }
         }
-        runCatching { recorder?.release() }
         runCatching {
             player?.pause()
             player?.flush()

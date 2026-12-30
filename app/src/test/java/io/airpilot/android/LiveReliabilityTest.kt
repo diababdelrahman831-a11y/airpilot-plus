@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 package io.airpilot.android
 
+import android.media.AudioManager
 import io.airpilot.android.capture.AudioStreamer
+import io.airpilot.android.capture.LiveMediaGuard
 import io.airpilot.android.providers.GeminiLiveTransport
 import io.airpilot.android.service.releaseResource
 import io.airpilot.android.ui.observeSessionStatus
@@ -41,7 +43,10 @@ class LiveReliabilityTest : GeminiLiveTransport.Callbacks {
     private var starts = 0
     private var ends = 0
     private val sockets = LinkedBlockingQueue<Socket>()
+    private var mode = AudioManager.MODE_NORMAL
+    private val guard = LiveMediaGuard({ mode })
     private val live = GeminiLiveTransport("test", "unused", callbacks = this,
+        media = guard,
         client = object : WebSocket.Factory {
             override fun newWebSocket(request: Request, listener: WebSocketListener) =
                 Socket(listener, request).also { sockets.add(it) }
@@ -88,7 +93,8 @@ class LiveReliabilityTest : GeminiLiveTransport.Callbacks {
         first.ready()
         first.end(1000)
         first.fail()
-        assertFalse(live.sendAudioChunk(byteArrayOf(1, 2)))
+        guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
+        assertFalse(live.sendAudioChunk(byteArrayOf(1, 2), checkNotNull(guard.beforeRead())))
         next().fail() // abnormal disconnection before setupComplete
         next().end(1011)
         val last = next()
@@ -108,6 +114,52 @@ class LiveReliabilityTest : GeminiLiveTransport.Callbacks {
         live.close()
         assertNull(sockets.poll(600, TimeUnit.MILLISECONDS))
         assertEquals(0, ends)
+    }
+
+    @Test fun noMediaDuringCallEvenIfFocusReturnsOrSocketResumes() {
+        live.connect()
+        val socket = next()
+        socket.ready()
+        guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
+        val old = checkNotNull(guard.beforeRead())
+        val pcm = byteArrayOf(1, 2)
+        assertTrue(live.sendAudioChunk(pcm, old))
+        assertTrue(JSONObject(socket.payload).getJSONObject("realtimeInput").has("audio"))
+        mode = AudioManager.MODE_IN_COMMUNICATION // Before the callback arrives.
+        val previous = socket.payload
+        assertFalse(live.sendAudioChunk(byteArrayOf(3, 4), old))
+        assertEquals(previous, socket.payload)
+        guard.focusChanged(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        socket.fail()
+        val next = next()
+        next.ready()
+        guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
+        val setup = next.payload
+        assertFalse(live.sendAudioChunk(pcm, old))
+        assertFalse(live.sendScreenFrame(pcm, Long.MAX_VALUE, force = true))
+        assertEquals(setup, next.payload)
+        mode = AudioManager.MODE_NORMAL
+        val fresh = checkNotNull(guard.beforeRead())
+        assertFalse(live.sendAudioChunk(pcm, old))
+        assertFalse(live.sendScreenFrame(pcm, fresh.sinceMs - 1, force = true))
+        assertTrue(live.sendAudioChunk(pcm, fresh))
+        guard.close()
+        assertFalse(live.sendAudioChunk(pcm, fresh))
+    }
+
+    @Test fun stopBeforeSetupCannotReopenOrSend() {
+        live.connect()
+        val socket = next()
+        guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
+        val ticket = checkNotNull(guard.beforeRead())
+        guard.close()
+        live.close()
+        socket.ready()
+        guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
+        assertEquals(0, starts)
+        assertNull(guard.beforeRead())
+        assertFalse(live.sendAudioChunk(byteArrayOf(1, 2), ticket))
+        assertTrue(socket.stopped)
     }
 
     @Test fun policyCloseIsTerminal() {

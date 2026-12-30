@@ -33,6 +33,7 @@ import io.airpilot.android.agent.PromptBuilder
 import io.airpilot.android.capture.AccessibilityScreenCapturer
 import io.airpilot.android.capture.AudioStreamer
 import io.airpilot.android.capture.FrameCapturer
+import io.airpilot.android.capture.LiveAudioPrivacy
 import io.airpilot.android.capture.ScreenCapturer
 import io.airpilot.android.input.GestureDispatcher
 import io.airpilot.android.memory.MemoryDatabase
@@ -144,8 +145,11 @@ class AgentForegroundService : Service() {
             val live = svc.liveTransport ?: return false
             val trimmed = prompt.trim()
             if (trimmed.isEmpty()) return false
-            latestLiveFrameJpeg(3_500L)?.let { frame ->
-                runCatching { live.sendScreenFrame(frame, force = true) }
+            if (svc.privacy?.guard?.permit() == null) return false
+            svc.capturer?.latestFrame()?.let { frame ->
+                if (System.currentTimeMillis() - frame.timestampMs in 0L..3_500L) {
+                    runCatching { live.sendScreenFrame(frame.jpeg, frame.timestampMs, force = true) }
+                }
             }
             live.sendTextContext(trimmed)
             return true
@@ -179,7 +183,8 @@ class AgentForegroundService : Service() {
     @Volatile
     private var capturer: FrameCapturer? = null
     private var orchestrator: AgentOrchestrator? = null
-    private var audioStreamer: AudioStreamer? = null
+    @Volatile private var audioStreamer: AudioStreamer? = null
+    @Volatile private var privacy: LiveAudioPrivacy? = null
     @Volatile
     private var liveTransport: GeminiLiveTransport? = null
     private var networkMonitor: NetworkQualityMonitor? = null
@@ -277,7 +282,10 @@ class AgentForegroundService : Service() {
             val ov = OverlayManager(
                 service = ax,
                 useAnswerCard = config.useAnswerCard,
-                onStopRequested = { main.post { stopSession("Stopped") } },
+                onStopRequested = {
+                    Log.i("PlusSession", "stopRequested source=redButton")
+                    stopSession("Stopped")
+                },
             ).also { overlay = it }
             val gestures = GestureDispatcher(ax, screenBounds, ov).also { activeGestures = it }
             val memoryEngine = if (config.memoryEnabled) MemoryEngine(MemoryDatabase(this)) else null
@@ -358,6 +366,7 @@ class AgentForegroundService : Service() {
                         frame?.let {
                             liveTransport?.sendScreenFrame(
                                 jpeg = it.jpeg,
+                                capturedAtMs = it.timestampMs,
                                 force = true,
                                 visualHash = it.visualHash,
                                 uiFingerprint = orchestrator?.latestUiFingerprint().orEmpty(),
@@ -518,40 +527,56 @@ class AgentForegroundService : Service() {
             "MEDIA_RESOLUTION_LOW"
         }
         val fastPath = LiveTranscriptFastPath().also { liveFastPath = it }
+        val protection = LiveAudioPrivacy(this, main) {
+            main.post {
+                if (active !== this) return@post
+                fastPathJob?.cancel()
+                fastPath.reset()
+                audioStreamer?.flushPlayback()
+                VoiceLevels.reset()
+            }
+        }
+        privacy = protection
+        protection.start()
+        val media = protection.guard
         val transport = GeminiLiveTransport(
             model = config.geminiLiveModel,
             apiKey = config.effectiveGeminiLiveKey(),
             memoryBlock = memBlock,
             mediaResolution = liveMediaRes,
             networkMonitor = networkMonitor,
+            media = media,
             callbacks = object : GeminiLiveTransport.Callbacks {
                 override fun onReady() {
+                    // Serialize ownership with the Stop button and service teardown. A late
+                    // setup callback must never allocate a recorder after the session ends.
                     main.post {
+                        if (active !== this@AgentForegroundService || privacy !== protection) return@post
+                        val streamer = AudioStreamer(scope, applicationContext, media, onFailure = {
+                            main.post { stopSession("Audio stream failed") }
+                        }) { pcm, ticket ->
+                            val sent = liveTransport?.sendAudioChunk(pcm, ticket) == true
+                            if (sent) VoiceLevels.pushPcm16(pcm, AudioStreamer.IN_SAMPLE_RATE)
+                            sent
+                        }
+                        audioStreamer = streamer
+                        try {
+                            streamer.start()
+                        } catch (e: Exception) {
+                            Log.e("PlusSession", "Audio init failed: ${e.javaClass.simpleName}")
+                            stopSession("Audio initialization failed")
+                            return@post
+                        }
                         ov.connected(voice = true)
                         ov.targetChanged(true)
                         ov.setPillState(getString(R.string.listening), 0xff22d3ee.toInt())
                         _status.value = getString(R.string.listening)
                     }
-                    audioStreamer = AudioStreamer(scope, applicationContext, onFailure = {
-                        main.post { stopSession("Audio stream failed") }
-                    }) { pcm ->
-                        VoiceLevels.pushPcm16(pcm, AudioStreamer.IN_SAMPLE_RATE)
-                        liveTransport?.sendAudioChunk(pcm) == true
-                    }.also {
-                        try {
-                            it.start()
-                        } catch (e: Exception) {
-                            it.close()
-                            android.util.Log.e("PlusSession", "Audio init failed: ${e.javaClass.simpleName}")
-                            main.post { stopSession("Audio initialization failed") }
-                            return
-                        }
-                    }
 
                     framePumpJob = scope.launch {
 
                         while (isActive) {
-                            if (screenUnavailable(this@AgentForegroundService)) {
+                            if (media.permit() == null || screenUnavailable(this@AgentForegroundService)) {
                                 delay(1000L)
                                 continue
                             }
@@ -568,6 +593,7 @@ class AgentForegroundService : Service() {
                                 cap.latestFrame()?.let { frame ->
                                     liveTransport?.sendScreenFrame(
                                         jpeg = frame.jpeg,
+                                        capturedAtMs = frame.timestampMs,
                                         visualHash = frame.visualHash,
                                         uiFingerprint = brain.latestUiFingerprint(),
                                     )
@@ -579,6 +605,7 @@ class AgentForegroundService : Service() {
                 }
 
                 override fun onAudioOut(pcm24k: ByteArray) {
+                    if (media.permit() == null) return
                     VoiceLevels.pushPcm16(pcm24k, AudioStreamer.OUT_SAMPLE_RATE)
                     audioStreamer?.playPcm24k(pcm24k)
                 }
@@ -588,6 +615,7 @@ class AgentForegroundService : Service() {
                 }
 
                 override fun onUserTranscript(text: String, isFinal: Boolean) {
+                    val ticket = media.permit() ?: return
                     if (screenUnavailable(this@AgentForegroundService)) return
                     val utterance = fastPath.appendChunk(text, isFinal)
                     if (utterance.isBlank()) return
@@ -597,6 +625,7 @@ class AgentForegroundService : Service() {
                     fastPathJob?.cancel()
                     fastPathJob = scope.launch {
                         if (!isFinal) delay(LiveTranscriptFastPath.DEBOUNCE_MS)
+                        if (media.permit() !== ticket) return@launch
                         val action = fastPath.tryMatchCandidate(utterance, isFinal) ?: return@launch
                         main.post {
                             ov.setCursorBusy(true)
@@ -624,6 +653,7 @@ class AgentForegroundService : Service() {
                 }
 
                 override fun onToolCall(callId: String, name: String, args: JSONObject) {
+                    if (media.permit() == null) return
                     fastPathJob?.cancel()
                     fastPath.reset()
                     main.post {
@@ -680,6 +710,8 @@ class AgentForegroundService : Service() {
     fun stopSession(reason: String? = null, timedOut: Boolean = false) {
         if (active !== this) return
         active = null
+        releaseResource("privacy") { privacy?.close() }
+        privacy = null
         limits.cancel()
         scope.cancel()
         releaseResource("wake") { liveWake?.let { if (it.isHeld) it.release() } }

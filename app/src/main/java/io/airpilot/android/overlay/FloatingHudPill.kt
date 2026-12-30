@@ -7,6 +7,7 @@ package io.airpilot.android.overlay
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -66,13 +67,19 @@ internal class FloatingHudPill(
     private val stopButton = ImageButton(context).apply {
         setImageResource(R.drawable.ic_stop)
         contentDescription = context.getString(R.string.stop)
-        background = GradientDrawable().apply {
+        // Keep the 30 dp red circle, including in RTL, inside a 48 dp touch target.
+        background = InsetDrawable(GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(0xffef4444.toInt())
-        }
+        }, dp(9))
         scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
-        setPadding(dp(6), dp(6), dp(6), dp(6))
-        setOnClickListener { onStop() }
+        setPadding(dp(15), dp(15), dp(15), dp(15))
+        setOnClickListener {
+            if (isEnabled) {
+                isEnabled = false
+                onStop()
+            }
+        }
     }
 
     private val dockLayoutListener = OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -82,18 +89,18 @@ internal class FloatingHudPill(
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        background = GradientDrawable().apply {
+        background = InsetDrawable(GradientDrawable().apply {
             setColor(0x9e090d14.toInt())
             cornerRadius = dp(999).toFloat()
             setStroke(maxOf(1, dp(1)), 0x42ffffff)
-        }
-        setPadding(dp(8), dp(5), dp(8), dp(5))
+        }, 0, dp(4), 0, dp(4))
+        setPaddingRelative(dp(8), 0, 0, 0)
 
         addView(gliderSlot, LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(6) })
         addView(bars, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
         addView(statusLabel, LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(10) })
-        addView(divider, LayoutParams(dp(1), dp(18)).apply { marginEnd = dp(8) })
-        addView(stopButton, LayoutParams(dp(30), dp(30)))
+        addView(divider, LayoutParams(dp(1), dp(18)))
+        addView(stopButton, LayoutParams(dp(48), dp(48)))
 
         addOnLayoutChangeListener(dockLayoutListener)
         gliderSlot.addOnLayoutChangeListener(dockLayoutListener)
