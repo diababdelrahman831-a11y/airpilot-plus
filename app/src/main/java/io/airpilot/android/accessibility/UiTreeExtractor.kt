@@ -26,6 +26,8 @@ data class UiElement(
     val editable: Boolean,
     val scrollable: Boolean,
     val focused: Boolean,
+    val resourceId: String = "",
+    val selected: Boolean = false,
 )
 
 /**
@@ -59,7 +61,7 @@ object CoordinateMapper {
 object UiTreeExtractor {
     const val MAX_ELEMENTS = 60
     private const val MAX_VISITED_NODES = 400
-    private val SEARCH_HINTS = listOf("search", "بحث", "ابحث", "url_bar", "query")
+    private val SEARCH_HINTS = listOf("search", "suche", "بحث", "ابحث", "url_bar", "query")
     private val VISUAL_HEAVY_KEYWORDS = listOf(
         "camera", "gallery", "photos", "youtube", "tiktok", "musically", "trill",
         "instagram", "netflix", "chrome", "firefox", "browser", "emmx", "maps",
@@ -124,6 +126,8 @@ object UiTreeExtractor {
                         editable = node.isEditable,
                         scrollable = node.isScrollable,
                         focused = node.isFocused,
+                        resourceId = node.viewIdResourceName?.substringAfterLast('/').orEmpty(),
+                        selected = node.isSelected,
                     )
                 }
             }

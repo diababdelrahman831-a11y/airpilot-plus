@@ -18,6 +18,10 @@ sealed class AgentAction {
         override val typeName = "open_app"
     }
 
+    data object PlayFirstYouTubeVideo : AgentAction() {
+        override val typeName = "play_first_youtube_video"
+    }
+
     data class ListApps(val filter: String = "") : AgentAction() {
         override val typeName = "list_installed_apps"
     }
@@ -240,6 +244,7 @@ object ActionParser {
     fun parseSingleObject(obj: JSONObject): AgentAction? {
         val kind = (obj.optString("action").ifBlank { obj.optString("type") }).trim().lowercase()
         return when (kind) {
+            "play_first_youtube_video" -> AgentAction.PlayFirstYouTubeVideo
             "open_app", "launch_app" -> {
                 val q = obj.optString("query", obj.optString("name", obj.optString("app", ""))).trim()
                 if (q.isNotEmpty()) AgentAction.OpenApp(q) else null
@@ -478,6 +483,7 @@ object ActionParser {
     }
 
     fun liveToolDeclarations(): JSONArray = JSONArray().apply {
+        put(tool("play_first_youtube_video", "For 'افتح يوتيوب وشغل أول فيديو' or play the first video on YouTube, call ONLY this once. Opens Home, selects the first regular video and checks playback. Never search for 'first video' or tap again.", emptyMap(), emptyList()))
         put(tool("open_app", "Launch an installed Android app directly by English or Arabic name (e.g. 'WhatsApp', 'واتساب', 'YouTube', 'يوتيوب', 'Settings'). ALWAYS prefer this over swiping home screens.", mapOf("query" to prop("string", "App name in English or Arabic")), listOf("query")))
         put(tool("list_installed_apps", "List installed launcher apps (optionally filtered by keyword) when unsure of an app's exact name.", mapOf("filter" to prop("string", "Optional keyword filter")), emptyList()))
         put(tool("open_settings", "Jump directly to an Android Settings page (wifi, bluetooth, battery, display, sound, alarms, apps, location, notifications, storage, language, network, airplane, or settings).", mapOf("section" to prop("string", "Settings section name in English or Arabic")), listOf("section")))

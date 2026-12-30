@@ -80,6 +80,8 @@ object InstantCommands {
         val text = raw.trim().trimEnd('.', '!', '؟', '?').trim()
         if (text.isEmpty() || text.length > 90) return null
 
+        if (YouTubeHome.isFirstRequest(text)) return listOf(AgentAction.PlayFirstYouTubeVideo)
+
         // Direct device & settings shortcuts (evaluated before generic open_app)
         matchRepeatedScroll(text)?.let { return listOf(it) }
         when {

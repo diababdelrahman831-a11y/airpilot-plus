@@ -28,6 +28,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun needsAccessibilityEvent(session: Boolean, recording: Boolean, type: Int): Boolean =
+    session || (recording && type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+
 /**
  * AirPilot's rootless Android Accessibility and IME bridge service.
  * Tracks the active non-sensitive app window, blocks password/system surfaces,
@@ -69,6 +72,10 @@ class ControlAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var focusedPackage: String? = null
+
+    @Volatile
+    internal var foregroundActivity: String? = null
+        private set
 
     @Volatile
     private var focusedInputInfo: EditorInfo? = null
@@ -154,14 +161,22 @@ class ControlAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
-        if (RoutineRecorder.isRecording) {
-            RoutineRecorder.onAccessibilityEvent(this, event)
-        }
+        val session = AgentForegroundService.active
+        val recording = RoutineRecorder.isRecording
+        if (!needsAccessibilityEvent(session != null, recording, event.eventType)) return
+        if (recording) RoutineRecorder.onAccessibilityEvent(this, event)
+        if (session == null) return
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED,
             -> {
                 val pkg = event.packageName?.toString()
+                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !pkg.isNullOrBlank()) {
+                    val name = event.className?.toString()
+                    if (pkg != focusedPackage || name?.startsWith("$pkg.") == true) {
+                        foregroundActivity = name?.takeIf { it.startsWith("$pkg.") }
+                    }
+                }
                 if (!pkg.isNullOrBlank()) focusedPackage = pkg
                 uiRevisionFlow.value = uiRevisionCounter.incrementAndGet()
                 AgentForegroundService.active?.onWindowStateChanged()

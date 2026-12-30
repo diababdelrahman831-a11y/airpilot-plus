@@ -17,7 +17,7 @@ object AppSkillsRegistry {
             pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b" ->
                 "WhatsApp: Use search_in_app(\"WhatsApp\", contact) or find_and_tap(\"Search\"/\"بحث\"). Use tap_and_type(\"Message\", text, false) to draft only; NEVER tap Send/إرسال without user confirmation."
             pkg == "com.google.android.youtube" ->
-                "YouTube: Always prefer search_in_app(\"YouTube\", query) deep-link over manual typing. Tap \"Skip\"/\"تخطي\" on ads. Swipe up/down inside Shorts."
+                "YouTube: Use play_first_youtube_video once for the first Home video. Use search_in_app only for a specific query. Do not tap twice or claim playback without PLAYING."
             pkg == "com.google.android.apps.maps" ->
                 "Maps: Prefer search_in_app(\"Maps\", place) deep-link first, then find_and_tap(\"Directions\"/\"الاتجاهات\") and \"Start\"/\"بدء\"."
             pkg in BROWSER_PACKAGES ->

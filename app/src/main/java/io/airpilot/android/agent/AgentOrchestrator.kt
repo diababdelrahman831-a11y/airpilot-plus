@@ -7,8 +7,11 @@ package io.airpilot.android.agent
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.Rect
+import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import io.airpilot.android.accessibility.CoordinateMapper
 import io.airpilot.android.accessibility.UiElement
 import io.airpilot.android.accessibility.UiTreeExtractor
@@ -38,6 +41,8 @@ import io.airpilot.android.scheduler.ScheduledTaskDatabase
 import io.airpilot.android.scheduler.TaskScheduler
 import io.airpilot.android.service.ControlAccessibilityService
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -66,11 +71,17 @@ class AgentOrchestrator(
         val detail: String,
         val terminal: Boolean = false,
         val mutatesScreen: Boolean = true,
+        val expectedPackage: String? = null,
+        val verified: Boolean = false,
+        val screenChanged: Boolean = false,
     )
 
     private val main = Handler(Looper.getMainLooper())
     private val cancelled = AtomicBoolean(false)
     private val liveLoopDetector = LoopDetector()
+    private val liveActions = Mutex()
+    private var playbackTapAt: Long? = null
+    private var recentFastState: UiState? = null
     private val recentFastLock = Any()
     private var recentFastKey: String? = null
     private var recentFastDetail: String = ""
@@ -180,25 +191,17 @@ class AgentOrchestrator(
         }
     }
 
-    suspend fun executeFastPathAction(action: AgentAction): ActionOutcome {
-        val preRev = service.currentUiRevision()
-        val prePkg = service.currentTarget()?.appPackage
+    suspend fun executeFastPathAction(action: AgentAction): ActionOutcome = liveActions.withLock {
         val outcome = executeAction(action)
-        if (outcome.ok) {
+        if (outcome.verified) {
+            recentFastState = readState()
             recordFastPathExecution(action, outcome.detail)
             recordLiveStep(action, outcome.detail, service.currentTarget()?.appPackage)
         }
         if (outcome.mutatesScreen) {
-            val appSwitch = expectsAppSwitch(action)
-            service.awaitUiSettle(
-                sinceRevision = preRev,
-                expectPackageChangeFrom = if (appSwitch) prePkg else null,
-                minSettleMs = if (appSwitch) 45L else 55L,
-                maxWaitMs = if (appSwitch) 360L else 280L,
-            )
             onPostActionFramePush(System.currentTimeMillis())
         }
-        return outcome
+        outcome
     }
 
     fun cancel() {
@@ -330,8 +333,6 @@ class AgentOrchestrator(
                     recordMemory(task, "Stopped", lastApp, learnedSteps, success = false, matchedPlaybooks)
                     return "Stopped"
                 }
-                val preRev = service.currentUiRevision()
-                val prePkg = service.currentTarget()?.appPackage
                 val outcome = executeAction(action)
                 lastActionSig = actionSignature(action)
                 history += "${action.typeName} -> ${if (outcome.ok) "ok" else "failed"} (${outcome.detail})"
@@ -347,13 +348,6 @@ class AgentOrchestrator(
                     break
                 }
                 if (outcome.mutatesScreen) {
-                    val appSwitch = expectsAppSwitch(action)
-                    service.awaitUiSettle(
-                        sinceRevision = preRev,
-                        expectPackageChangeFrom = if (appSwitch) prePkg else null,
-                        minSettleMs = 60L,
-                        maxWaitMs = if (appSwitch) 750L else 240L,
-                    )
                     lastActionCompletedMs = System.currentTimeMillis()
                 } else {
                     delay(25L)
@@ -419,12 +413,18 @@ class AgentOrchestrator(
         }
     }
 
-    suspend fun executeLiveToolCall(name: String, args: JSONObject): JSONObject {
-        if (io.airpilot.android.service.screenUnavailable(service)) return JSONObject().put("ok", false).put("error", "Screen locked")
-        val action = ActionParser.parseToolCall(name, args)
-            ?: return JSONObject().put("ok", false).put("error", "Unsupported tool or invalid args: $name")
+    suspend fun executeLiveToolCall(name: String, args: JSONObject): JSONObject = liveActions.withLock {
+        if (io.airpilot.android.service.screenUnavailable(service)) return JSONObject().put("ok", false).put("verified", false).put("error", "Screen locked")
+        val parsed = ActionParser.parseToolCall(name, args)
+            ?: return JSONObject().put("ok", false).put("verified", false).put("error", "Unsupported tool or invalid args: $name")
+        val task = synchronized(liveMemoryLock) { liveCurrentTask }
+        val action = YouTubeHome.route(parsed, task)
         val fastHit = checkRecentFastPathHit(action)
         if (fastHit != null) {
+            val current = readState()
+            if (current == null || current != recentFastState) {
+                return JSONObject().put("ok", false).put("verified", false).put("error", "Previous action no longer verifiable")
+            }
             val refreshed = refreshUiElements()
             val activePkg = service.currentTarget()?.appPackage ?: "unknown"
             val uiSummary = UiTreeExtractor.formatTable(refreshed.take(30), screenBounds.width(), screenBounds.height())
@@ -432,28 +432,20 @@ class AgentOrchestrator(
                 .put("ok", true)
                 .put("detail", "Already completed via live fast-path: $fastHit")
                 .put("fast_path_dedup", true)
+                .put("verified", true)
                 .put("active_app", activePkg)
-                .put("screen_changed", true)
+                .put("screen_changed", false)
                 .put("ui_elements", uiSummary)
         }
-        val preRev = service.currentUiRevision()
-        val prePkg = service.currentTarget()?.appPackage
         val outcome = executeAction(action)
         if (outcome.mutatesScreen) {
-            val appSwitch = expectsAppSwitch(action)
-            service.awaitUiSettle(
-                sinceRevision = preRev,
-                expectPackageChangeFrom = if (appSwitch) prePkg else null,
-                minSettleMs = if (appSwitch) 110L else 55L,
-                maxWaitMs = if (appSwitch) 460L else 280L,
-            )
             onPostActionFramePush(System.currentTimeMillis())
         } else {
             delay(20L)
         }
         val refreshed = refreshUiElements()
         val activePkg = service.currentTarget()?.appPackage ?: "unknown"
-        if (outcome.ok && outcome.mutatesScreen) {
+        if (outcome.verified && outcome.mutatesScreen) {
             recordLiveStep(action, outcome.detail, activePkg)
         }
         val obs = if (outcome.mutatesScreen) {
@@ -478,9 +470,11 @@ class AgentOrchestrator(
         val screenState = if (refreshed.size <= 2) "loading_or_minimal_ui" else "ready"
         return JSONObject()
             .put("ok", outcome.ok)
+            .put("verified", outcome.verified)
+            .apply { if (!outcome.ok) put("error", outcome.detail) }
             .put("detail", outcome.detail)
             .put("active_app", activePkg)
-            .put("screen_changed", obs.screenChanged)
+            .put("screen_changed", outcome.screenChanged)
             .put("visible_elements_count", refreshed.size)
             .put("screen_state", screenState)
             .apply {
@@ -503,7 +497,144 @@ class AgentOrchestrator(
             (action is AgentAction.DeviceShortcut && action.kind.lowercase() in setOf("set_timer", "set_alarm", "open_dialer")) ||
             (action is AgentAction.PressKey && action.key.equals("home", ignoreCase = true))
 
+    private fun readState(): UiState? {
+        if (cancelled.get() || io.airpilot.android.service.screenUnavailable(service)) return null
+        val target = service.currentTarget() ?: return null
+        val root = service.currentRootNode() ?: return null
+        if (root.windowId != target.windowId || root.packageName?.toString() != target.appPackage) return null
+        val nodes = UiTreeExtractor.extract(root, screenBounds.width(), screenBounds.height())
+        return UiState(target.appPackage, target.windowId, nodes, service.foregroundActivity)
+    }
+
+    private suspend fun playFirstYouTubeVideo(): ActionOutcome {
+        val pkg = YouTubeHome.PACKAGE
+        val width = screenBounds.width()
+        val height = screenBounds.height()
+        val home = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/"))
+            .setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { service.startActivity(home) }.isFailure) {
+            return ActionOutcome(false, "YouTube Home unavailable", mutatesScreen = false)
+        }
+        // A warm launch can leave the previous video expanded. Collapse only that player,
+        // then use the actual bottom tab to return to the top of the feed.
+        playbackTapAt = SystemClock.elapsedRealtime()
+        fun youtube() = readState()?.takeIf { it.pkg == pkg }
+        val expanded = awaitStable {
+            youtube()?.elements?.let {
+                when {
+                    YouTubeHome.expanded(it, width) -> true
+                    YouTubeHome.homeTab(it, height) != null || YouTubeHome.isHome(it) -> false
+                    else -> null
+                }
+            }
+        } ?: return ActionOutcome(false, "YouTube navigation unavailable. Do not tap the previous player.")
+        if (expanded && youtube()?.elements?.let { YouTubeHome.expanded(it, width) } == true) {
+            if (!service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)) {
+                return ActionOutcome(false, "Could not collapse the previous player")
+            }
+        }
+        val tab = awaitStable(1_500) {
+            youtube()?.elements?.takeUnless { YouTubeHome.expanded(it, width) }?.let { YouTubeHome.homeTab(it, height)?.copy(id = 0) }
+        }
+        if (tab != null) {
+            if (youtube()?.elements?.let { YouTubeHome.homeTab(it, height)?.copy(id = 0) } != tab ||
+                !gestures.tap(tab.centerX.toFloat(), tab.centerY.toFloat())
+            ) return ActionOutcome(false, "YouTube Home tab changed or tap rejected")
+            delay(450) // The same window remains selected during the scroll-to-top animation.
+        }
+        fun feed() = youtube()?.takeIf { !YouTubeHome.expanded(it.elements, width) && YouTubeHome.isHome(it.elements) }
+        val homeWindow = awaitStable { feed()?.window } ?: return ActionOutcome(false, "YouTube Home not confirmed")
+        fun first() = readState()?.let { YouTubeHome.firstCard(it, homeWindow, width) }
+        var card = awaitStable(1_450, 150) { first() }
+        if (card == null) {
+            // A Shorts grid can fill the first viewport. Scroll once inside the confirmed feed only.
+            if (feed()?.window != homeWindow || !gestures.swipe(width * .3f, height * .72f, width * .3f, height * .28f, 640)) {
+                return ActionOutcome(false, "YouTube Home lost or scroll failed")
+            }
+            card = awaitStable(2_200, 180) { first() }
+                ?: return ActionOutcome(false, "No identifiable regular video on YouTube Home. Do not guess or search.")
+        }
+        val verdict = OnDeviceSafetyGate.evaluate("tap_element", pkg, card.label, confirmationsEnabled = config.confirmationsEnabled)
+        if (!enforceVerdict(verdict, "Play first Video") || first() != card) {
+            return ActionOutcome(false, "Video card changed or selection declined")
+        }
+        if (YouTubeHome.playback(service, pkg) == PlaybackState.STATE_PLAYING) {
+            return ActionOutcome(false, "YouTube is already playing. Cannot attribute playback to this selection.")
+        }
+        playbackTapAt = SystemClock.elapsedRealtime()
+        if (!gestures.tap(card.centerX.toFloat(), card.centerY.toFloat(), false)) {
+            return ActionOutcome(false, "Video tap rejected")
+        }
+        return verifyPlayback(pkg)
+    }
+
+    private suspend fun verifyPlayback(pkg: String): ActionOutcome {
+        if (!AirPilotNotificationListener.isEnabled(service)) {
+            return ActionOutcome(false, "Playback unconfirmed. No access to Android playback state. Do not tap again.")
+        }
+        val playing = awaitStable(7_000, 500) {
+            if (cancelled.get() || service.currentTarget()?.appPackage != pkg) null
+            else YouTubeHome.playing(YouTubeHome.playback(service, pkg))
+        }
+        return if (playing != null) {
+            ActionOutcome(true, "$pkg PLAYING(3)", verified = true, screenChanged = true)
+        } else {
+            ActionOutcome(false, "$pkg playback unconfirmed (PLAYING not observed or notification access unavailable). Do not tap again.")
+        }
+    }
+
     suspend fun executeAction(action: AgentAction): ActionOutcome {
+        if (cancelled.get() || io.airpilot.android.service.screenUnavailable(service)) {
+            return ActionOutcome(false, "Cancelled or screen locked", mutatesScreen = false)
+        }
+        val before = readState()
+        val selectingVideo = before?.pkg == YouTubeHome.PACKAGE &&
+            (action is AgentAction.FindAndTap || action is AgentAction.TapElement || action is AgentAction.TapPoint) &&
+            (YouTubeHome.isFirstRequest(synchronized(liveMemoryLock) { liveCurrentTask }) ||
+                before.elements.any { it.resourceId == "search_query" } && when (action) {
+                    is AgentAction.FindAndTap -> AppLauncher.findBestElement(action.label, before.elements)
+                    is AgentAction.TapElement -> before.elements.firstOrNull { it.id == action.elementId }
+                    else -> null
+                }?.let { it.bottom - it.top > screenBounds.width() * .4 } == true)
+        if (before?.pkg == YouTubeHome.PACKAGE &&
+            playbackTapAt?.let { YouTubeHome.repeatTap(action, SystemClock.elapsedRealtime() - it) } == true
+        ) return ActionOutcome(false, "Video selection already attempted. Do not tap or toggle playback again.", mutatesScreen = false)
+        if (action is AgentAction.TapElement) {
+            val previous = latestElements.firstOrNull { it.id == action.elementId }
+            if (previous == null || before?.elements?.contains(previous) != true) {
+                return ActionOutcome(false, "Stale element. Re-read the current screen.", mutatesScreen = false)
+            }
+        }
+        latestElements = before?.elements.orEmpty()
+        val mediaPlay = action is AgentAction.DeviceShortcut && action.kind == "media_control" && action.value == "play"
+        if (mediaPlay && (before == null || YouTubeHome.playback(service, before.pkg) == PlaybackState.STATE_PLAYING)) {
+            return ActionOutcome(false, "Playback already active or unavailable. Did not toggle.", mutatesScreen = false)
+        }
+        val result = dispatchAction(action)
+        if (!result.ok || !result.mutatesScreen || result.verified || action is AgentAction.RunSteps) return result
+        if (selectingVideo) {
+            playbackTapAt = SystemClock.elapsedRealtime()
+            return verifyPlayback(YouTubeHome.PACKAGE)
+        }
+        if (mediaPlay && before != null) return verifyPlayback(before.pkg)
+        if (action is AgentAction.OpenUrl && Regex("(?i)(youtube\\.com/watch|youtu\\.be/)").containsMatchIn(action.url)) {
+            return verifyPlayback(YouTubeHome.PACKAGE)
+        }
+        val expected = result.expectedPackage
+        val proof = awaitStable(if (expectsAppSwitch(action)) 2_800 else 1_300) {
+            readState()?.takeIf { it.proves(action, before, expected) }?.let {
+                Triple(it.pkg, it.window, before != null && it.changedFrom(before))
+            }
+        }
+        if (proof == null || cancelled.get()) {
+            return ActionOutcome(false, "No confirmed UI change for ${action.typeName} (target=${expected ?: "current window"}). Do not claim success.")
+        }
+        val observed = "Observed ${proof.first} window ${proof.second}"
+        return result.copy(verified = true, screenChanged = proof.third,
+            detail = if (proof.third) "${result.detail}. $observed" else "$observed. Target confirmed without a measured transition.")
+    }
+
+    private suspend fun dispatchAction(action: AgentAction): ActionOutcome {
         if (io.airpilot.android.service.screenUnavailable(service)) return ActionOutcome(false, "Screen locked", mutatesScreen = false)
         if (cancelled.get()) return ActionOutcome(false, "Cancelled", mutatesScreen = false)
         val target = service.currentTarget()
@@ -548,12 +679,14 @@ class AgentOrchestrator(
         }
 
         return when (action) {
+            AgentAction.PlayFirstYouTubeVideo -> playFirstYouTubeVideo()
             is AgentAction.OpenApp -> {
                 val preferredPkg = if (config.memoryEnabled) {
                     runCatching { memory?.preferredPackageFor(action.query) }.getOrNull()
                 } else null
-                val (ok, detail) = AppLauncher.openApp(service, action.query, preferredPackage = preferredPkg)
-                ActionOutcome(ok, detail, mutatesScreen = ok)
+                var expected: String? = null
+                val (ok, detail) = AppLauncher.openApp(service, action.query, preferredPackage = preferredPkg) { expected = it }
+                ActionOutcome(ok, detail, mutatesScreen = ok, expectedPackage = expected)
             }
             is AgentAction.SaveMemory -> {
                 val mem = if (config.memoryEnabled) memory else null
@@ -767,7 +900,8 @@ class AgentOrchestrator(
             }
             is AgentAction.OpenSettings -> {
                 val (ok, detail) = AppLauncher.openSettings(service, action.section)
-                ActionOutcome(ok, detail, mutatesScreen = ok)
+                val expected = Intent(AppLauncher.resolveSettingsAction(action.section)).resolveActivity(service.packageManager)?.packageName
+                ActionOutcome(ok, detail, mutatesScreen = ok, expectedPackage = expected)
             }
             is AgentAction.WebSearch -> {
                 val (ok, detail) = AppLauncher.openWebSearch(service, action.query)
@@ -819,7 +953,7 @@ class AgentOrchestrator(
                     val preRev = service.currentUiRevision()
                     val ok = gestures.swipe(sx, sy, ex, ey, action.durationMs)
                     if (!ok) {
-                        return ActionOutcome(done > 0, if (done > 0) "Scrolled $done/$repeats times" else "Swipe failed", mutatesScreen = done > 0)
+                        return ActionOutcome(false, "Swipe failed after $done/$repeats", mutatesScreen = done > 0)
                     }
                     done++
                     if (i < repeats - 1) {
@@ -914,18 +1048,10 @@ class AgentOrchestrator(
         if (action.app.isNotBlank()) {
             AppLauncher.buildAppSearchDeepLink(action.app, action.query)?.let { spec ->
                 val (ok, detail) = AppLauncher.openDeepLink(service, spec)
-                return ActionOutcome(ok, detail, mutatesScreen = ok)
+                return ActionOutcome(ok, detail, mutatesScreen = ok, expectedPackage = spec.targetPackage)
             }
-            val preRev = service.currentUiRevision()
-            val prePkg = service.currentTarget()?.appPackage
-            val (opened, openDetail) = AppLauncher.openApp(service, action.app)
-            if (!opened) return ActionOutcome(false, openDetail, mutatesScreen = false)
-            service.awaitUiSettle(
-                sinceRevision = preRev,
-                expectPackageChangeFrom = prePkg,
-                minSettleMs = 150L,
-                maxWaitMs = 950L,
-            )
+            val launch = executeAction(AgentAction.OpenApp(action.app))
+            if (!launch.ok) return launch
         }
 
         val elements = refreshUiElements()
@@ -1003,31 +1129,24 @@ class AgentOrchestrator(
     private suspend fun executeRunSteps(action: AgentAction.RunSteps): ActionOutcome {
         val summary = mutableListOf<String>()
         var mutated = false
+        var changed = false
         for (step in action.steps.take(4)) {
             if (cancelled.get()) return ActionOutcome(false, "Cancelled", mutatesScreen = mutated)
             if (step is AgentAction.RunSteps) continue
-            val preRev = service.currentUiRevision()
-            val prePkg = service.currentTarget()?.appPackage
             val res = executeAction(step)
             summary += "${step.typeName}:${if (res.ok) "ok" else "fail"}"
-            if (res.mutatesScreen) mutated = true
-            if (res.terminal) {
-                return ActionOutcome(res.ok, res.detail, terminal = true, mutatesScreen = mutated)
-            }
-            if (!res.ok) {
-                return ActionOutcome(false, "${res.detail} [after ${summary.joinToString(", ")}]", mutatesScreen = mutated)
-            }
             if (res.mutatesScreen) {
-                val appSwitch = expectsAppSwitch(step)
-                service.awaitUiSettle(
-                    sinceRevision = preRev,
-                    expectPackageChangeFrom = if (appSwitch) prePkg else null,
-                    minSettleMs = 60L,
-                    maxWaitMs = if (appSwitch) 750L else 240L,
-                )
+                mutated = true
+                changed = changed || res.screenChanged
+            }
+            if (res.terminal) {
+                return ActionOutcome(res.ok, res.detail, terminal = true, mutatesScreen = mutated, verified = res.verified)
+            }
+            if (!res.ok || (res.mutatesScreen && !res.verified)) {
+                return ActionOutcome(false, "${res.detail} [after ${summary.joinToString(", ")}]", mutatesScreen = mutated, screenChanged = changed)
             }
         }
-        return ActionOutcome(true, "Completed ${summary.joinToString(", ")}", mutatesScreen = mutated)
+        return ActionOutcome(true, "Completed ${summary.joinToString(", ")}", mutatesScreen = mutated, verified = mutated, screenChanged = changed)
     }
 
     private suspend fun enforceVerdict(verdict: OnDeviceSafetyGate.Verdict, summary: String): Boolean =

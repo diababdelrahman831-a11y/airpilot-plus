@@ -48,7 +48,7 @@ class AppLauncherTest {
         assertEquals("android.settings.WIFI_SETTINGS", AppLauncher.resolveSettingsAction("wifi"))
         assertEquals("android.settings.WIFI_SETTINGS", AppLauncher.resolveSettingsAction("واي فاي"))
         assertEquals("android.settings.BLUETOOTH_SETTINGS", AppLauncher.resolveSettingsAction("البلوتوث"))
-        assertEquals("android.settings.BATTERY_SAVER_SETTINGS", AppLauncher.resolveSettingsAction("البطارية"))
+        assertEquals("android.intent.action.POWER_USAGE_SUMMARY", AppLauncher.resolveSettingsAction("البطارية"))
         assertEquals("android.settings.DISPLAY_SETTINGS", AppLauncher.resolveSettingsAction("display"))
         assertEquals("android.intent.action.SHOW_ALARMS", AppLauncher.resolveSettingsAction("منبه"))
         assertEquals("android.settings.SETTINGS", AppLauncher.resolveSettingsAction("unknown"))

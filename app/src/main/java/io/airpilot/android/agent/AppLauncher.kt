@@ -45,13 +45,13 @@ object AppLauncher {
         "youtube music" to listOf("youtube music", "yt music", "يوتيوب ميوزك"),
         "chrome" to listOf("chrome", "google chrome", "com.android.chrome", "كروم", "جوجل كروم", "متصفح", "المتصفح"),
         "camera" to listOf("camera", "كاميرا", "الكاميرا"),
-        "settings" to listOf("settings", "com.android.settings", "اعدادات", "الاعدادات", "الضبط", "ضبط"),
+        "settings" to listOf("settings", "einstellungen", "com.android.settings", "اعدادات", "الاعدادات", "الضبط", "ضبط"),
         "maps" to listOf("maps", "google maps", "com.google.android.apps.maps", "خرائط", "خرايط", "الخرائط", "مابس", "جوجل مابس"),
         "gmail" to listOf("gmail", "com.google.android.gm", "جيميل", "الجيميل", "ايميل", "البريد"),
         "phone" to listOf("phone", "dialer", "call", "هاتف", "الهاتف", "اتصال", "الاتصال", "مكالمات", "المكالمات", "تليفون"),
         "messages" to listOf("messages", "sms", "رسائل", "الرسائل", "رسايل", "الرسايل"),
         "contacts" to listOf("contacts", "جهات الاتصال", "الاسماء", "اسماء"),
-        "calculator" to listOf("calculator", "calc", "حاسبة", "الحاسبة", "الة حاسبة", "الالة الحاسبة"),
+        "calculator" to listOf("calculator", "calc", "rechner", "taschenrechner", "حاسبة", "الحاسبة", "الة حاسبة", "الالة الحاسبة"),
         "clock" to listOf("clock", "alarm", "timer", "ساعة", "الساعة", "منبه", "المنبه"),
         "calendar" to listOf("calendar", "تقويم", "التقويم", "نتيجة"),
         "gallery" to listOf("gallery", "photos", "google photos", "معرض", "المعرض", "صور", "الصور", "الاستوديو", "استوديو"),
@@ -91,15 +91,26 @@ object AppLauncher {
     private val SETTINGS_SECTIONS: Map<String, String> = mapOf(
         "wifi" to Settings.ACTION_WIFI_SETTINGS,
         "wi-fi" to Settings.ACTION_WIFI_SETTINGS,
+        "wlan" to Settings.ACTION_WIFI_SETTINGS,
         "واي فاي" to Settings.ACTION_WIFI_SETTINGS,
         "وايفاي" to Settings.ACTION_WIFI_SETTINGS,
         "bluetooth" to Settings.ACTION_BLUETOOTH_SETTINGS,
         "بلوتوث" to Settings.ACTION_BLUETOOTH_SETTINGS,
         "البلوتوث" to Settings.ACTION_BLUETOOTH_SETTINGS,
-        "battery" to Settings.ACTION_BATTERY_SAVER_SETTINGS,
-        "power" to Settings.ACTION_BATTERY_SAVER_SETTINGS,
-        "بطارية" to Settings.ACTION_BATTERY_SAVER_SETTINGS,
-        "البطارية" to Settings.ACTION_BATTERY_SAVER_SETTINGS,
+        "battery saver" to Settings.ACTION_BATTERY_SAVER_SETTINGS,
+        "battery" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "power" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "بطارية" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "البطارية" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "akku" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "batterie" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "akku und gerätewartung" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "akku und geratewartung" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "gerätewartung" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "geratewartung" to Intent.ACTION_POWER_USAGE_SUMMARY,
+        "anzeige" to Settings.ACTION_DISPLAY_SETTINGS,
+        "bildschirm" to Settings.ACTION_DISPLAY_SETTINGS,
+        "helligkeit" to Settings.ACTION_DISPLAY_SETTINGS,
         "display" to Settings.ACTION_DISPLAY_SETTINGS,
         "brightness" to Settings.ACTION_DISPLAY_SETTINGS,
         "screen" to Settings.ACTION_DISPLAY_SETTINGS,
@@ -109,6 +120,11 @@ object AppLauncher {
         "sound" to Settings.ACTION_SOUND_SETTINGS,
         "volume" to Settings.ACTION_SOUND_SETTINGS,
         "audio" to Settings.ACTION_SOUND_SETTINGS,
+        "ton" to Settings.ACTION_SOUND_SETTINGS,
+        "töne" to Settings.ACTION_SOUND_SETTINGS,
+        "tone" to Settings.ACTION_SOUND_SETTINGS,
+        "lautstärke" to Settings.ACTION_SOUND_SETTINGS,
+        "lautstarke" to Settings.ACTION_SOUND_SETTINGS,
         "صوت" to Settings.ACTION_SOUND_SETTINGS,
         "الصوت" to Settings.ACTION_SOUND_SETTINGS,
         "alarms" to "android.intent.action.SHOW_ALARMS",
@@ -176,6 +192,8 @@ object AppLauncher {
         "مابس" to listOf("com.google.android.apps.maps"),
         "جوجل مابس" to listOf("com.google.android.apps.maps"),
         "settings" to listOf("com.android.settings"),
+        "einstellungen" to listOf("com.android.settings"),
+        "rechner" to listOf("com.sec.android.app.popupcalculator", "com.google.android.calculator"),
         "اعدادات" to listOf("com.android.settings"),
         "ضبط" to listOf("com.android.settings"),
         "gmail" to listOf("com.google.android.gm"),
@@ -269,6 +287,9 @@ object AppLauncher {
         val norm = normalizeText(rawQuery)
         if (norm.isEmpty()) return emptyList()
         val noAl = norm.removePrefix("ال").trim()
+        if (norm in setOf("اله حاسبه", "اله الحاسبه") || noAl in setOf("calculator", "حاسبه", "اله حاسبه", "اله الحاسبه", "taschenrechner")) {
+            return FAST_KNOWN_PACKAGES.getValue("rechner")
+        }
         FAST_KNOWN_PACKAGES[norm]?.let { return it }
         FAST_KNOWN_PACKAGES[noAl]?.let { return it }
         return emptyList()
@@ -303,6 +324,7 @@ object AppLauncher {
         context: Context,
         query: String,
         preferredPackage: String? = null,
+        onLaunch: (String) -> Unit = {},
     ): Pair<Boolean, String> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return false to "App name is empty"
@@ -319,6 +341,7 @@ object AppLauncher {
                 prefIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 val ok = runCatching {
                     context.startActivity(prefIntent)
+                    onLaunch(preferredPackage)
                     true
                 }.getOrDefault(false)
                 if (ok) return true to "Opened $trimmed ($preferredPackage)"
@@ -332,6 +355,7 @@ object AppLauncher {
             fastIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
             val ok = runCatching {
                 context.startActivity(fastIntent)
+                onLaunch(pkg)
                 true
             }.getOrDefault(false)
             if (ok) return true to "Opened $trimmed ($pkg)"
@@ -354,6 +378,7 @@ object AppLauncher {
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         return runCatching {
             context.startActivity(launch)
+            onLaunch(match.packageName)
             true to "Opened ${match.label} (${match.packageName})"
         }.getOrElse { err ->
             false to "Failed to open ${match.label}: ${err.message ?: err.javaClass.simpleName}"
@@ -379,17 +404,15 @@ object AppLauncher {
 
     fun openSettings(context: Context, section: String): Pair<Boolean, String> {
         val action = resolveSettingsAction(section)
+        if (action == Settings.ACTION_SETTINGS && normalizeText(section).removePrefix("ال") !in
+            setOf("", "settings", "main", "اعدادات", "ضبط", "einstellungen")
+        ) return false to "Unknown Settings section: $section"
         val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching {
             context.startActivity(intent)
             true to "Opened settings ($action)"
         }.getOrElse {
-            runCatching {
-                context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                true to "Opened main Settings"
-            }.getOrElse { err ->
-                false to "Could not open Settings: ${err.message ?: err.javaClass.simpleName}"
-            }
+            false to "Could not open Settings section: $section"
         }
     }
 
@@ -454,7 +477,7 @@ object AppLauncher {
                 true
             }.getOrDefault(false)
             if (launched) return true to spec.label
-            if (!spec.url.startsWith("https://")) {
+            if (!spec.url.startsWith("https://") || spec.targetPackage == YouTubeHome.PACKAGE) {
                 return false to "Could not open ${spec.targetPackage} for deep-link search"
             }
         }
@@ -522,8 +545,13 @@ object AppLauncher {
             runCatching {
                 when (cmd) {
                     "play_pause", "pause", "play" -> {
-                        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
-                        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+                        val key = when (cmd) {
+                            "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+                            "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+                            else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                        }
+                        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, key))
+                        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, key))
                     }
                     "next" -> {
                         am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_NEXT))
@@ -582,13 +610,15 @@ object AppLauncher {
 
     internal fun findSearchControl(elements: List<UiElement>): UiElement? {
         if (elements.isEmpty()) return null
-        val exactIds = setOf("search_src_text", "search_bar", "search_button", "menu_search")
-        val generalHints = listOf("ابحث في", "search", "بحث", "ابحث")
+        val exactIds = setOf("search_src_text", "search_bar", "search_button", "menu_search", "search_query", "search_box")
+        val generalHints = listOf("ابحث في", "search", "بحث", "ابحث", "suchen", "suche")
         return elements
-            .filter { el -> (el.clickable || el.editable) && el.label.isNotBlank() }
+            .filter { el -> el.clickable || el.editable }
             .mapNotNull { el ->
                 val lower = normalizeText(el.label)
                 var score = when {
+                    el.resourceId in exactIds -> 120
+                    el.resourceId in setOf("voice_search", "search_clear") || lower == "sprachsuche" -> return@mapNotNull null
                     exactIds.any { lower.contains(normalizeText(it)) } -> 60
                     generalHints.any { lower == normalizeText(it) } -> 50
                     generalHints.any { lower.contains(normalizeText(it)) } -> 35
@@ -653,13 +683,20 @@ object AppLauncher {
     internal fun findBestElement(query: String, elements: List<UiElement>): UiElement? {
         val target = normalizeText(query)
         if (target.isEmpty() || elements.isEmpty()) return null
+        elements.firstOrNull { it.resourceId.isNotEmpty() && it.resourceId == query.substringAfterLast('/') }?.let { return it }
+        if (target in setOf("search", "suche", "suchen", "بحث", "ابحث")) return findSearchControl(elements)
+        val aliases = when (target.removePrefix("ال")) {
+            "display", "anzeige", "شاشه" -> setOf("display", "anzeige", "شاشه")
+            "battery", "akku", "بطاريه" -> setOf("battery", "akku", "بطاريه")
+            else -> emptySet()
+        }
         var best: UiElement? = null
         var bestScore = 0
         for (el in elements) {
             val label = normalizeText(el.label)
             if (label.isEmpty()) continue
             var score = when {
-                label == target -> 100
+                label == target || label.removePrefix("ال") in aliases -> 100
                 label.startsWith(target) -> 88
                 label.contains(target) -> 78
                 target.contains(label) && label.length >= 3 -> 70
