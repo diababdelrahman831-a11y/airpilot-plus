@@ -44,7 +44,7 @@ class LiveReliabilityTest : GeminiLiveTransport.Callbacks {
     private var ends = 0
     private val sockets = LinkedBlockingQueue<Socket>()
     private var mode = AudioManager.MODE_NORMAL
-    private val guard = LiveMediaGuard({ mode })
+    private val guard = LiveMediaGuard({ mode }).apply { focusChanged(AudioManager.AUDIOFOCUS_GAIN) }
     private val live = GeminiLiveTransport("test", "unused", callbacks = this,
         media = guard,
         client = object : WebSocket.Factory {
@@ -116,7 +116,7 @@ class LiveReliabilityTest : GeminiLiveTransport.Callbacks {
         assertEquals(0, ends)
     }
 
-    @Test fun noMediaDuringCallEvenIfFocusReturnsOrSocketResumes() {
+    @Test fun noMediaOrReconnectDuringCallEvenIfFocusReturns() {
         live.connect()
         val socket = next()
         socket.ready()
@@ -131,20 +131,130 @@ class LiveReliabilityTest : GeminiLiveTransport.Callbacks {
         assertEquals(previous, socket.payload)
         guard.focusChanged(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
         socket.fail()
-        val next = next()
-        next.ready()
         guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
-        val setup = next.payload
+        assertNull(sockets.poll(450, TimeUnit.MILLISECONDS))
         assertFalse(live.sendAudioChunk(pcm, old))
         assertFalse(live.sendScreenFrame(pcm, Long.MAX_VALUE, force = true))
-        assertEquals(setup, next.payload)
+        assertEquals(previous, socket.payload)
         mode = AudioManager.MODE_NORMAL
         val fresh = checkNotNull(guard.beforeRead())
+        val next = next()
+        next.ready()
         assertFalse(live.sendAudioChunk(pcm, old))
         assertFalse(live.sendScreenFrame(pcm, fresh.sinceMs - 1, force = true))
         assertTrue(live.sendAudioChunk(pcm, fresh))
         guard.close()
         assertFalse(live.sendAudioChunk(pcm, fresh))
+    }
+
+    @Test fun longCallPolicyCloseDefersUntilFocusAndFallsBackOnceOnBadHandle() {
+        live.connect()
+        val s = next()
+        s.ready()
+        s.message("""{"sessionResumptionUpdate":{"newHandle":"prior","resumable":true}}""")
+        val old = checkNotNull(guard.beforeRead())
+        guard.focusChanged(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        guard.modeChanged(AudioManager.MODE_RINGTONE)
+        guard.modeChanged(AudioManager.MODE_IN_CALL)
+        s.listener.onClosing(s, 1008, "idle")
+        s.end(1008)
+        s.fail()
+        guard.modeChanged(AudioManager.MODE_NORMAL)
+        assertNull(sockets.poll(400, TimeUnit.MILLISECONDS))
+        assertEquals(0, ends)
+        guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
+        val resume = next()
+        assertEquals("prior", JSONObject(resume.payload).getJSONObject("setup")
+            .getJSONObject("sessionResumption").getString("handle"))
+        resume.end(1008)
+        val fresh = next()
+        assertFalse(JSONObject(fresh.payload).getJSONObject("setup")
+            .getJSONObject("sessionResumption").has("handle"))
+        fresh.ready()
+        assertFalse(live.sendAudioChunk(byteArrayOf(1, 2), old))
+        assertTrue(live.sendAudioChunk(byteArrayOf(1, 2), checkNotNull(guard.beforeRead())))
+        assertEquals(1, starts)
+        assertEquals(0, ends)
+        fresh.end(1008)
+        assertEquals(1, ends)
+        assertTrue(sockets.isEmpty())
+    }
+
+    @Test fun callRejectsAllInputsAndInvalidatesOutstandingToolResults() {
+        live.connect()
+        val s = next()
+        s.ready()
+        val old = checkNotNull(guard.beforeRead())
+        val initial = s.payload
+        mode = AudioManager.MODE_IN_CALL
+        assertFalse(live.sendTextContext("blocked", old))
+        live.sendToolResponse("old", "test", JSONObject(), old)
+        assertFalse(live.sendScreenFrame(byteArrayOf(9), Long.MAX_VALUE, force = true))
+        assertFalse(live.sendAudioChunk(byteArrayOf(3, 4), old))
+        assertEquals(initial, s.payload)
+        mode = AudioManager.MODE_NORMAL
+        val fresh = checkNotNull(guard.beforeRead())
+        live.sendToolResponse("old", "test", JSONObject(), old)
+        assertFalse(live.sendTextContext("late", old))
+        assertEquals(initial, s.payload)
+        assertTrue(live.sendTextContext("allowed", fresh))
+        live.sendToolResponse("new", "test", JSONObject(), fresh)
+        assertTrue(JSONObject(s.payload).has("toolResponse"))
+    }
+
+    @Test fun callCloseWithRevokedHandleUsesFreshSetupAfterModeThenFocus() {
+        live.connect()
+        val s = next()
+        s.ready()
+        s.message("""{"sessionResumptionUpdate":{"newHandle":"discard","resumable":true}}""")
+        s.message("""{"sessionResumptionUpdate":{"resumable":false}}""")
+        guard.modeChanged(AudioManager.MODE_IN_COMMUNICATION)
+        guard.focusChanged(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+        s.end(4001)
+        guard.modeChanged(AudioManager.MODE_NORMAL)
+        assertTrue(sockets.isEmpty())
+        guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
+        val fresh = next()
+        assertFalse(JSONObject(fresh.payload).getJSONObject("setup")
+            .getJSONObject("sessionResumption").has("handle"))
+        fresh.ready()
+        assertEquals(1, starts)
+        assertEquals(0, ends)
+    }
+
+    @Test fun blockedSetupAndPendingRetryDoNotConnectAfterStop() {
+        live.connect()
+        val s = sockets.take()
+        mode = AudioManager.MODE_IN_CALL
+        s.listener.onOpen(s, Response.Builder().request(s.req).protocol(Protocol.HTTP_1_1)
+            .code(101).message("Switching Protocols").build())
+        assertEquals("", s.payload)
+        assertTrue(s.stopped)
+        s.fail()
+        guard.close()
+        live.close()
+        mode = AudioManager.MODE_NORMAL
+        guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
+        assertNull(sockets.poll(400, TimeUnit.MILLISECONDS))
+        assertEquals(0, ends)
+    }
+
+    @Test fun callDuringBackoffBlocksNetworkAndJsonErrorOnResumeFallsBack() {
+        live.connect()
+        val s = next()
+        s.ready()
+        s.message("""{"sessionResumptionUpdate":{"newHandle":"prior","resumable":true}}""")
+        s.fail()
+        guard.modeChanged(AudioManager.MODE_IN_CALL)
+        assertNull(sockets.poll(500, TimeUnit.MILLISECONDS))
+        guard.modeChanged(AudioManager.MODE_NORMAL)
+        val resume = next()
+        resume.message("""{"error":{"message":"expired"}}""")
+        val fresh = next()
+        assertFalse(JSONObject(fresh.payload).getJSONObject("setup").getJSONObject("sessionResumption").has("handle"))
+        fresh.ready()
+        assertEquals(1, starts)
+        assertEquals(0, ends)
     }
 
     @Test fun stopBeforeSetupCannotReopenOrSend() {

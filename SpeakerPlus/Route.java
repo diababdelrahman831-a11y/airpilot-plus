@@ -12,7 +12,8 @@ public class Route extends Service {
             Log.i("PlusRoute","boot ready, awaiting binding");
         }
     }
-    boolean running, active;
+    boolean running, live;
+    int requestedId;
     AudioManager audio;
     final AudioManager.OnModeChangedListener modes=mode->updateRoute();
     final AudioManager.OnCommunicationDeviceChangedListener changes=d->updateRoute();
@@ -29,11 +30,13 @@ public class Route extends Service {
     }
     @Override public IBinder onBind(Intent intent){
         running=true;
-        Log.i("PlusRoute","bound");
+        live="local.skydive.routeplus.LIVE".equals(intent.getAction());
+        Log.i("PlusRoute","bound live="+live);
         updateRoute();
         return new Binder();
     }
     @Override public boolean onUnbind(Intent intent){
+        if(live!="local.skydive.routeplus.LIVE".equals(intent.getAction()))return false;
         running=false;
         release("unbind");
         return false;
@@ -55,33 +58,47 @@ public class Route extends Service {
         }
         return false;
     }
+    // One owner for speaker and bidirectional Bluetooth. Never open SCO for a UI preview.
+    static int target(int mode, boolean live, boolean external, int... available){
+        if(mode!=AudioManager.MODE_NORMAL)return 0;
+        int speaker=0;
+        for(int type:available){
+            if(live && (type==AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        type==AudioDeviceInfo.TYPE_BLE_HEADSET))return type;
+            if(type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && !external)speaker=type;
+        }
+        return speaker;
+    }
     void updateRoute(){
         if(!running)return;
-
-        if(audio.getMode()!=AudioManager.MODE_NORMAL){release("الأولوية للمكالمة");return;}
-        if(external()){release("الأولوية للسماعة المتصلة");return;}
+        int mode=audio.getMode();
+        if(mode!=AudioManager.MODE_NORMAL){release("call");return;}
+        java.util.List<AudioDeviceInfo> devices=audio.getAvailableCommunicationDevices();
+        int[] types=new int[devices.size()];
+        for(int i=0;i<devices.size();i++)types[i]=devices.get(i).getType();
+        int type=target(mode,live,external(),types);
         AudioDeviceInfo current=audio.getCommunicationDevice();
-        if(current!=null && current.getType()!=AudioDeviceInfo.TYPE_BUILTIN_SPEAKER &&
-           current.getType()!=AudioDeviceInfo.TYPE_BUILTIN_EARPIECE){
-            release("مخرج صوت خارجي");return;
+        Log.i("PlusRoute","available="+java.util.Arrays.toString(types)+" target="+type+
+              " actual="+(current==null?0:current.getType())+" requestedId="+requestedId);
+        if(type==0){release("external or no communication device");return;}
+        for(AudioDeviceInfo d:devices){
+            if(d.getType()!=type)continue;
+            if(requestedId==d.getId())return; // Selection is asynchronous.
+            release("switch");
+            if(audio.getMode()!=AudioManager.MODE_NORMAL)return;
+            boolean ok=audio.setCommunicationDevice(d);
+            if(ok)requestedId=d.getId();
+            Log.i("PlusRoute","request type="+type+" id="+d.getId()+" accepted="+ok);
+            return;
         }
-        if(active && current!=null && current.getType()==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)return;
-        for(AudioDeviceInfo d:audio.getAvailableCommunicationDevices()){
-            if(d.getType()==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && audio.setCommunicationDevice(d)){
-                active=true;
-                android.util.Log.i("PlusRoute","speaker requested");
-                return;
-            }
-        }
-        release("السبيكر غير متاح حالياً");
     }
     void release(String why){
 
-        if(active){
+        if(requestedId!=0){
             audio.clearCommunicationDevice();
             android.util.Log.i("PlusRoute","release "+why);
         }
-        active=false;
+        requestedId=0;
     }
     public void onDestroy(){
         running=false;

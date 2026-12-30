@@ -7,6 +7,7 @@ package io.airpilot.android.capture
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -111,21 +112,37 @@ internal class AudioStreamer(
     @android.annotation.TargetApi(31)
     private fun followSpeaker(rec: AudioRecord) {
         val manager = context.getSystemService(AudioManager::class.java) ?: return
+        var previous: Int? = null
         fun applyInput(output: AudioDeviceInfo?) {
             if (closed) return
             communicationOutput = output?.type
-            val bottom = if (output?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER &&
+            val bluetooth = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+            }
+            val bottom = if (!bluetooth && output?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER &&
                 manager.mode == AudioManager.MODE_NORMAL) {
                 manager.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull {
                     it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC && it.address == "bottom"
                 }
             } else null
+            val id = bottom?.id ?: 0
+            if (id == previous) return
             val accepted = rec.setPreferredDevice(bottom)
-            Log.i("PlusSession", "preferredInput=${bottom?.id} accepted=$accepted")
+            if (accepted) previous = id
+            Log.i("PlusSession", "preferredInput=${bottom?.id} accepted=$accepted bluetooth=$bluetooth")
         }
         val listener = AudioManager.OnCommunicationDeviceChangedListener { applyInput(it) }
+        val devices = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<AudioDeviceInfo>) = applyInput(manager.communicationDevice)
+            override fun onAudioDevicesRemoved(removed: Array<AudioDeviceInfo>) = applyInput(manager.communicationDevice)
+        }
         manager.addOnCommunicationDeviceChangedListener(context.mainExecutor, listener)
-        removeRouteListener = { manager.removeOnCommunicationDeviceChangedListener(listener) }
+        manager.registerAudioDeviceCallback(devices, null)
+        removeRouteListener = {
+            manager.unregisterAudioDeviceCallback(devices)
+            manager.removeOnCommunicationDeviceChangedListener(listener)
+        }
         applyInput(manager.communicationDevice)
     }
     private var aec: AcousticEchoCanceler? = null

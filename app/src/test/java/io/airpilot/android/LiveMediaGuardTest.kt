@@ -14,7 +14,7 @@ class LiveMediaGuardTest {
     private val guard = LiveMediaGuard({ check(!failed); mode }, { blocks++ })
     private fun gain() = guard.focusChanged(AudioManager.AUDIOFOCUS_GAIN)
     private fun send(ticket: LiveMediaGuard.Permit) =
-        guard.enqueue(ticket, audio = true) { sends++; true }
+        guard.enqueue(ticket, LiveMediaGuard.Input.AUDIO) { sends++; true }
 
     @Test fun noAdmissionUntilGrantedAndNeverAfterShutdown() {
         assertNull(guard.beforeRead())

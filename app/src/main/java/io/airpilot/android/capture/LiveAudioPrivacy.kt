@@ -15,11 +15,27 @@ internal class LiveMediaGuard(
     private val onBlocked: () -> Unit = {},
 ) {
     class Permit(val sinceMs: Long)
+    enum class Input { AUDIO, SCREEN, TEXT, TOOL, SETUP }
     private var current: Permit? = null
     private var focus = false
     private var reportedMode = AudioManager.MODE_NORMAL
     private var closed = false
-    private var sent = 0L
+    private val sent = LongArray(Input.entries.size)
+    private var audioBytes = 0L
+    private val power = PcmPower()
+    private var onAllowed: (() -> Unit)? = null
+
+    private fun totals() = "audioSent=${sent[Input.AUDIO.ordinal]} audioBytes=$audioBytes " +
+        "screenSent=${sent[Input.SCREEN.ordinal]} textSent=${sent[Input.TEXT.ordinal]} " +
+        "toolSent=${sent[Input.TOOL.ordinal]} setupSent=${sent[Input.SETUP.ordinal]} pcmRmsDbfs=${power.dbfs()}"
+
+    // Atomic check and registration: a gain racing a close cannot lose the wake-up.
+    // The callback only posts to the transport executor, never takes its lock.
+    @Synchronized fun deferIfBlocked(post: () -> Unit): Boolean {
+        if (permit() != null) return false
+        if (!closed) onAllowed = post
+        return true
+    }
 
     @Synchronized fun focusChanged(change: Int) {
         if (closed) return
@@ -46,23 +62,32 @@ internal class LiveMediaGuard(
         val allowed = focus && reportedMode == AudioManager.MODE_NORMAL && mode == AudioManager.MODE_NORMAL
         if (allowed != (current != null)) {
             current = if (allowed) Permit(System.currentTimeMillis()) else null
-            Log.i("PlusSession", "mediaAllowed=$allowed focus=$focus mode=$mode reported=$reportedMode audioSent=$sent")
-            if (!allowed) onBlocked()
+            Log.i("PlusSession", "mediaAllowed=$allowed focus=$focus mode=$mode reported=$reportedMode ${totals()}")
+            if (!allowed) onBlocked() else {
+                val post = onAllowed
+                onAllowed = null
+                post?.invoke()
+            }
         }
         return current
     }
 
-    // Only the nonblocking WebSocket enqueue runs under this lock, never encoding or AudioRecord.read.
-    @Synchronized fun enqueue(ticket: Permit, audio: Boolean, send: () -> Boolean): Boolean {
+    // No encoding or blocking I/O under the permit lock. Keep counts, never speech.
+    @Synchronized fun enqueue(ticket: Permit, kind: Input, pcm: ByteArray? = null, send: () -> Boolean): Boolean {
         if (permit() !== ticket || !send()) return false
-        if (audio) sent++
+        sent[kind.ordinal]++
+        if (pcm != null) {
+            audioBytes += pcm.size
+            power.add(pcm)
+        }
         return true
     }
 
     @Synchronized fun close() {
         closed = true
         current = null
-        Log.i("PlusSession", "mediaClosed audioSent=$sent")
+        onAllowed = null
+        Log.i("PlusSession", "mediaClosed ${totals()}")
     }
 }
 

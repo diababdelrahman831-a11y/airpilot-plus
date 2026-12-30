@@ -145,14 +145,13 @@ class AgentForegroundService : Service() {
             val live = svc.liveTransport ?: return false
             val trimmed = prompt.trim()
             if (trimmed.isEmpty()) return false
-            if (svc.privacy?.guard?.permit() == null) return false
+            val ticket = svc.privacy?.guard?.permit() ?: return false
             svc.capturer?.latestFrame()?.let { frame ->
                 if (System.currentTimeMillis() - frame.timestampMs in 0L..3_500L) {
                     runCatching { live.sendScreenFrame(frame.jpeg, frame.timestampMs, force = true) }
                 }
             }
-            live.sendTextContext(trimmed)
-            return true
+            return live.sendTextContext(trimmed, ticket)
         }
 
         internal fun resolveForegroundServiceTypes(
@@ -653,7 +652,7 @@ class AgentForegroundService : Service() {
                 }
 
                 override fun onToolCall(callId: String, name: String, args: JSONObject) {
-                    if (media.permit() == null) return
+                    val ticket = media.permit() ?: return
                     fastPathJob?.cancel()
                     fastPath.reset()
                     main.post {
@@ -663,7 +662,7 @@ class AgentForegroundService : Service() {
                     scope.launch {
                         try {
                             val response = brain.executeLiveToolCall(name, args)
-                            liveTransport?.sendToolResponse(callId, name, response)
+                            liveTransport?.sendToolResponse(callId, name, response, ticket)
                         } finally {
                             main.post {
                                 if (active === this@AgentForegroundService) {

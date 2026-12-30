@@ -10,6 +10,7 @@ object SpeakerLink : ServiceConnection {
     private var previewing = false
     private var inSession = false
     private var bound = false
+    private var boundForSession = false
     fun preview(context: Context, show: Boolean) {
         previewing = show && !inSession
         update(context.applicationContext)
@@ -20,13 +21,16 @@ object SpeakerLink : ServiceConnection {
         update(context.applicationContext)
     }
     private fun update(app: Context) {
-        if (bound == (previewing || inSession)) return
+        if (bound == (previewing || inSession) && (!bound || boundForSession == inSession)) return
         if (bound) {
             app.unbindService(this)
             bound = false
-        } else {
+        }
+        if (previewing || inSession) {
             val pkg = "local.skydive.routeplus"
             val target = Intent().setClassName(pkg, "$pkg.Route")
+            if (inSession) target.action = "$pkg.LIVE"
+            boundForSession = inSession
             if (app.packageManager.checkSignatures(app.packageName, pkg) != android.content.pm.PackageManager.SIGNATURE_MATCH) {
                 Log.w("PlusSession","Missing or untrusted speaker helper")
                 return

@@ -68,6 +68,8 @@ android {
         }
     }
 
+    // Exercise the same route policy compiled into the separately signed helper.
+    sourceSets.getByName("test").java.srcDir("../SpeakerPlus")
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.all {
